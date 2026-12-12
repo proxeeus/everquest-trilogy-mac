@@ -50,7 +50,7 @@ open "EverQuest Trilogy.app"
 ```
 
 The first build takes a few minutes. Your game folder is only read. The server is the one in your `eqhost.txt`, and the
-app starts the client with `patchme` by itself. Settings changed in the game are kept in `client/`.
+app starts the client with `patchme` by itself. Its icon is the game's own, read from your `eqgame.exe`. Settings changed in the game are kept in `client/`.
 
 ## Resolutions and full screen
 
