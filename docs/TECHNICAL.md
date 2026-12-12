@@ -56,7 +56,7 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     whole screen, not a macOS Space, so the client's mode changes do not animate. The app is now marked as Retina-aware;
     ordinary windows keep one pixel to a point (`viewDidChangeBackingProperties`).
 19. Processor use, from profiles of a character standing in East Commonlands: 157% of a core before, 56 to 68% after the
-    first three changes below; the fourth is measured only by `tests/modes/pixels.sh` for correctness so far.
+    first three changes below; 44% at character select with the fourth.
     - One full core was the client's sound listener thread (004ee325), which only looks at a flag and calls Sleep(0). A
       thread that comes straight back 50 times now sleeps a millisecond (k32_core.c `give_way`).
     - 12% was Miles' music timer, whose SuspendThread searched every function's name each time.
@@ -65,6 +65,9 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     - For each piece of text the whole surface was copied out and back, and each letter shaped again. GDI now draws on a
       32-bit surface itself (`w64_bitmap_over`), letters are kept (`ft_pic`), and copies that leave out a colour go
       through a plain loop.
+      GDI must leave the fourth byte of such a pixel 0, as on Windows: written as 255 it made the client's see-through
+      fuchsia (0x00ff00ff) a different colour, and every name at character select stood on a fuchsia block. The
+      comparison now also looks at the colour bits only, and `tests/modes/pixels.sh` writes a name the way the client does.
     The converted game code itself needs about a quarter of a core at 640x480.
 
 ## Known gaps and tracing

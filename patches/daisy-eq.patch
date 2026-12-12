@@ -88,7 +88,7 @@ index 0c9aafb..3d57600 100644
      extern uint32_t pe2_xaudio2_object(const uint32_t *g);   /* runtime/xaudio32.c: XAudio2 2.0-2.7 */
 diff --git a/runtime/d3d7.m b/runtime/d3d7.m
 new file mode 100644
-index 0000000..e5a2b90
+index 0000000..67e983f
 --- /dev/null
 +++ b/runtime/d3d7.m
 @@ -0,0 +1,437 @@
@@ -301,8 +301,8 @@ index 0000000..e5a2b90
 +            if (m->bpp == 16) for (int x = 0; x < m->w; x++) o[x] = dd_px_to_bgra(m, ((const uint16_t *)r)[x]);
 +            else if (m->bpp == 32) { if (m->amask == 0xFF000000u && m->rmask == 0xFF0000) memcpy(o, r, (size_t)m->w * 4); else for (int x = 0; x < m->w; x++) o[x] = dd_px_to_bgra(m, ((const uint32_t *)r)[x]); }
 +            else for (int x = 0; x < m->w; x++) o[x] = dd_px_to_bgra(m, m->bpp == 24 ? (uint32_t)(r[3 * x] | r[3 * x + 1] << 8 | r[3 * x + 2] << 16) : r[x]); }
-+        if (s->has_srckey) for (int y = 0; y < m->h; y++) for (int x = 0; x < m->w; x++) { uint32_t v = m->bpp == 16 ? ((uint16_t *)(m->px + y * m->pitch))[x] : m->bpp == 32 ? ((uint32_t *)(m->px + y * m->pitch))[x] : m->px[y * m->pitch + x];
-+            if (v >= s->srckey_lo && v <= s->srckey_hi) tmp[y * m->w + x] &= 0xFFFFFF; }
++        uint32_t kb = m->bpp == 32 ? (m->rmask | m->gmask | m->bmask | m->amask) : ~0u; if (s->has_srckey) for (int y = 0; y < m->h; y++) for (int x = 0; x < m->w; x++) { uint32_t v = m->bpp == 16 ? ((uint16_t *)(m->px + y * m->pitch))[x] : m->bpp == 32 ? ((uint32_t *)(m->px + y * m->pitch))[x] : m->px[y * m->pitch + x];
++            if (m->bpp == 32) v &= kb; if (v >= (s->srckey_lo & kb) && v <= (s->srckey_hi & kb)) tmp[y * m->w + x] &= 0xFFFFFF; }
 +        [t replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)m->w, (NSUInteger)m->h) mipmapLevel:(NSUInteger)l withBytes:tmp bytesPerRow:(NSUInteger)m->w * 4];
 +    }
 +    free(tmp); [(id)s->tex release]; s->tex = t; s->tex_uniq = u; return t;
@@ -530,7 +530,7 @@ index 0000000..e5a2b90
 +NATIVE(d3dv7impl, GetClipPlane, 3) { if (a[1] < 6 && a[2]) memcpy(P(a[2]), V(a[0])->planes[a[1]], 16); return D3D_OK; }
 +NATIVE(d3dv7impl, GetInfo, 4) { return 1; }
 diff --git a/runtime/ddraw.m b/runtime/ddraw.m
-index b7725ba..e7b9a25 100644
+index b7725ba..f6fe54e 100644
 --- a/runtime/ddraw.m
 +++ b/runtime/ddraw.m
 @@ -7,12 +7,10 @@
@@ -810,20 +810,30 @@ index b7725ba..e7b9a25 100644
      return r;
  }
  NATIVE(ddsimpl, AddAttachedSurface, 2) { ddsurf *s = S(a[0]), *t = S(a[1]); if (t->caps & 0x20000) s->zbuf = t; else if (!s->back) s->back = t; t->o.ref++; return DD_OK; }
-@@ -437,6 +472,12 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -431,29 +466,40 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+     int dw = dr.r - dr.l, dh = dr.b - dr.t, sw = sr.r - sr.l, sh = sr.b - sr.t;
+     if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
+     int same = d->bpp == s->bpp && (d->bpp == 8 || (d->rmask == s->rmask && d->gmask == s->gmask && d->bmask == s->bmask));
++    uint32_t kb = s->bpp == 32 ? (s->rmask | s->gmask | s->bmask | s->amask) : ~0u; klo &= kb; khi &= kb;   /* the bits that are colour */
+     for (int y = 0; y < dh; y++) {
+         int ty = dr.t + y; if (ty < 0 || ty >= d->h) continue;
+         int sy = sr.t + (my ? (dh - 1 - y) : y) * sh / dh; if (sy < 0 || sy >= s->h) continue;
          if (same && !key && !mx && dw == sw && dr.l >= 0 && dr.r <= d->w && sr.l >= 0 && sr.r <= s->w) {
              int bp = d->bpp / 8; memmove(d->px + ty * d->pitch + dr.l * bp, s->px + sy * s->pitch + sr.l * bp, (size_t)(dw * bp)); continue;
          }
 +        if (same && key && !mx && dw == sw && d->bpp >= 16 && d->bpp != 24 && dr.l >= 0 && dr.r <= d->w && sr.l >= 0 && sr.r <= s->w) {
 +            void *to = d->px + ty * d->pitch + dr.l * (d->bpp / 8); const void *from = s->px + sy * s->pitch + sr.l * (s->bpp / 8);
 +            if (d->bpp == 16) { uint16_t *q = to; const uint16_t *v = from; for (int x = 0; x < dw; x++) if (v[x] < klo || v[x] > khi) q[x] = v[x]; }
-+            else { uint32_t *q = to; const uint32_t *v = from; for (int x = 0; x < dw; x++) if (v[x] < klo || v[x] > khi) q[x] = v[x]; }
++            else { uint32_t *q = to; const uint32_t *v = from; for (int x = 0; x < dw; x++) if ((v[x] & kb) < klo || (v[x] & kb) > khi) q[x] = v[x]; }
 +            continue;
 +        }
          for (int x = 0; x < dw; x++) {
              int tx = dr.l + x; if (tx < 0 || tx >= d->w) continue;
              int sx = sr.l + (mx ? (dw - 1 - x) : x) * sw / dw; if (sx < 0 || sx >= s->w) continue;
-@@ -446,14 +487,18 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+             uint32_t v = get_px(s, sx, sy);
+-            if (key && v >= klo && v <= khi) continue;
++            if (key && (v & kb) >= klo && (v & kb) <= khi) continue;
+             put_px(d, tx, ty, same ? v : from_bgra(d, to_bgra(s, v)));
          }
      }
  }
@@ -843,7 +853,7 @@ index b7725ba..e7b9a25 100644
      } else if (a[2]) {
          ddsurf *s = S(a[2]); rc sr; if (!s->px || !rect_of(s, a[3], &sr)) return DD_OK;
          int key = 0; uint32_t klo = 0, khi = 0;
-@@ -469,6 +514,8 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -469,6 +515,8 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
  NATIVE(ddsimpl, BltBatch, 4) { return DDERR_UNSUPPORTED; }
  NATIVE(ddsimpl, BltFast, 6) {
      ddsurf *d = S(a[0]), *s = S(a[3]); if (!d->px || !s->px) return DDERR_GENERIC;
@@ -852,7 +862,7 @@ index b7725ba..e7b9a25 100644
      rc sr; if (!rect_of(s, a[4], &sr)) return DD_OK;
      rc dr = {(int)a[1], (int)a[2], (int)a[1] + sr.r - sr.l, (int)a[2] + sr.b - sr.t};
      int key = (a[5] & 1) && s->has_srckey;
-@@ -479,8 +526,8 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -479,8 +527,8 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
  NATIVE(ddsimpl, DeleteAttachedSurface, 3) { ddsurf *s = S(a[0]); if (a[2] && s->zbuf == S(a[2])) s->zbuf = 0; return DD_OK; }
  NATIVE(ddsimpl, EnumAttachedSurfaces, 3) {
      ddsurf *s = S(a[0]); int sl = VER(a[0]);
@@ -863,7 +873,7 @@ index b7725ba..e7b9a25 100644
          uint32_t sz = sl >= 3 ? 124 : 108; uint8_t *ds = lo_alloc(sz, 1); *(uint32_t *)ds = sz; fill_desc(list[i], ds, sl >= 3);
          list[i]->o.ref++; uint32_t args[3] = {s_ifc(list[i], sl), A32(ds), a[1]};
          uint32_t r = (uint32_t)pe2_callback(a[2], args, 3); lo_free(ds); if (!r) break;
-@@ -488,18 +535,30 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -488,18 +536,30 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
      return DD_OK;
  }
  NATIVE(ddsimpl, EnumOverlayZOrders, 4) { return DD_OK; }
@@ -899,7 +909,7 @@ index b7725ba..e7b9a25 100644
      if (!t) { if (a[2]) PUTOBJ(a[2], 0); return DDERR_NOTFOUND; }
      t->o.ref++; PUTOBJ(a[2], s_ifc(t, VER(a[0]))); return DD_OK;
  }
-@@ -516,28 +575,35 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -516,28 +576,35 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
     ReleaseDC. Where the window layer has no real drawing (the classic game runtime) the text is simply not drawn. */
  NATIVE(ddsimpl, GetDC, 2) {
      ddsurf *s = S(a[0]); if (!s->px || !a[1]) return DDERR_INVALIDPARAMS;
@@ -942,7 +952,7 @@ index b7725ba..e7b9a25 100644
      if (s->primary) touched(s);
      return DD_OK;
  }
-@@ -550,6 +616,8 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -550,6 +617,8 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
  NATIVE(ddsimpl, IsLost, 1) { return DD_OK; }
  NATIVE(ddsimpl, Lock, 5) {
      ddsurf *s = S(a[0]); uint8_t *ds = P(a[2]); if (!ds || !s->px) return DDERR_INVALIDPARAMS;
@@ -951,7 +961,7 @@ index b7725ba..e7b9a25 100644
      fill_desc(s, ds, VER(a[0]) >= 3); ((uint32_t *)ds)[1] |= 0x800;   /* LPSURFACE */
      rc r; uint8_t *p = s->px;
      if (a[1] && rect_of(s, a[1], &r)) p += r.t * s->pitch + r.l * (s->bpp / 8);
-@@ -570,7 +638,7 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -570,7 +639,7 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
      if (s->primary) { g_last_primary = s; for (int i = 1; i < s->chain_n; i++) s->chain[i]->pal = s->pal; touched(s); }
      return DD_OK;
  }
@@ -1856,19 +1866,20 @@ index bbc288f..d61bdb0 100644
                 '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'IOSurface', '-framework', 'OpenGL', '-framework', 'CoreGraphics', '-framework', 'CoreText', '-framework', 'ImageIO', '-framework', 'CoreServices', '-framework', 'AudioToolbox', '-framework', 'CoreAudio', '-framework', 'Security']
          return subprocess.run(cmd, capture_output=True, text=True)
 diff --git a/w64/draw.h b/w64/draw.h
-index 5ab5d70..7f5553a 100644
+index 5ab5d70..754a82a 100644
 --- a/w64/draw.h
 +++ b/w64/draw.h
-@@ -72,6 +72,8 @@ G(CreateBitmapIndirect, void *, const uint8_t *b) { int32_t v[4]; memcpy(v, b, 1
+@@ -72,6 +72,9 @@ G(CreateBitmapIndirect, void *, const uint8_t *b) { int32_t v[4]; memcpy(v, b, 1
  G(CreateDiscardableBitmap, void *, gdc *d, int w, int h) { return bmp(w, -h, 32); }
  static uint32_t palat(const uint8_t *bi) { uint32_t sz; memcpy(&sz, bi, 4); uint32_t comp; memcpy(&comp, bi + 16, 4); return sz + (comp == 3 && sz == 40 ? 12 : 0); }
  static void palget(gobj *b, const uint8_t *bi, uint32_t u) { uint32_t used; memcpy(&used, bi + 32, 4); int n = 1 << b->bpp; if (used && (int)used < n) n = used; if (u == 0) memcpy(b->pal, bi + palat(bi), 4u * n); }
-+/* make a bitmap an opening onto pixels that are somewhere else (a DirectDraw surface's); they are not freed with it */
++/* make a bitmap an opening onto pixels that are somewhere else (a DirectDraw surface's); they are not freed with it, and
++   their fourth byte is written as 0, as Windows' GDI does: EverQuest's see-through colour is compared with it */
 +void w64_bitmap_over(void *h, uint8_t *px, int w, int hh, int stride) { gobj *b = h; if (!OK(b) || b->kind != 1) return; if (b->own) free(b->bits); b->own = 0; b->bits = px; b->w = w; b->h = -hh; b->stride = stride; b->bpp = 32; }
  G(CreateDIBSection, void *, void *d, const uint8_t *bi, uint32_t u, void **bits, void *s, uint32_t o) { int32_t w, h; uint16_t bp; memcpy(&w, bi + 4, 4); memcpy(&h, bi + 8, 4); memcpy(&bp, bi + 14, 2); gobj *b = bmp(w, h, bp); if (bp <= 8) palget(b, bi, u); if (bits) *bits = b->bits; return b; }
  G(SelectObject, void *, gdc *d, gobj *o) { if (!OK(d) || d->kind != 9 || !OK(o)) return 0; gobj *p = 0; switch (o->kind) { case 1: p = d->bmp; d->bmp = o; return p ? p : w64_stock(15); case 4: p = d->font; d->font = o; return p ? p : w64_stock(13); case 2: p = d->br; d->br = o; return p; case 5: p = d->pen; d->pen = o; return p; case 6: w64_rg_free(d->clip); d->clip = w64_rg_op(o, 0, 5); for (int i = 0; i < d->clip->nr; i++) { d->clip->rr[4*i] += d->ox; d->clip->rr[4*i+2] += d->ox; d->clip->rr[4*i+1] += d->oy; d->clip->rr[4*i+3] += d->oy; } reff(d); return (void *)2; } return w64_stock(15); }
  G(SelectClipRgn, int, gdc *d, gobj *o) { if (!OK(d)) return 0; if (o) { w_gdi32_SelectObject(d, o); return rkind(o); } w64_rg_free(d->clip); d->clip = 0; reff(d); return 2; }
-@@ -96,23 +98,30 @@ G(DPtoLP, int, gdc *d, int32_t *p, int n) { for (int i = 0; i < n; i++) { p[2*i]
+@@ -96,26 +99,33 @@ G(DPtoLP, int, gdc *d, int32_t *p, int n) { for (int i = 0; i < n; i++) { p[2*i]
  G(LPtoDP, int, gdc *d, int32_t *p, int n) { for (int i = 0; i < n; i++) { p[2*i] -= d->wx - d->vx; p[2*i+1] -= d->wy - d->vy; } return 1; }
  G(SetBrushOrgEx, int, gdc *d, int x, int y, int32_t *o) { if (o) o[0] = o[1] = 0; return 1; }
  G(GetDeviceCaps, int, void *d, int i) { return i == 88 || i == 90 ? 96 : i == 12 ? 32 : i == 14 ? 1 : i == 24 ? -1 : i == 38 ? 0x7e99 : i == 116 ? 60 : i == 8 || i == 118 ? (int)w64_screen().width : i == 10 || i == 117 ? (int)w64_screen().height : i == 4 ? 500 : i == 6 ? 300 : 0; }
@@ -1904,8 +1915,26 @@ index 5ab5d70..7f5553a 100644
 +G(GetNearestColor, uint32_t, void *d, uint32_t c) { return colorref(c); }
  /* ---- pixels */
  static uint32_t pix(const gobj *b, int x, int y) { if (x < 0 || y < 0 || x >= b->w || y >= abs(b->h)) return 0; const uint8_t *r = b->bits + (size_t)b->stride * (b->h > 0 ? b->h - 1 - y : y); switch (b->bpp) { case 8: return b->pal[r[x]] & 0xffffff; case 4: return b->pal[r[x >> 1] >> (x & 1 ? 0 : 4) & 15] & 0xffffff; case 16: { uint16_t v = ((uint16_t *)r)[x]; return (v >> 10 & 31) << 19 | (v >> 5 & 31) << 11 | (v & 31) << 3; } case 24: return r[3*x] | r[3*x+1] << 8 | r[3*x+2] << 16; case 32: return ((uint32_t *)r)[x]; case 1: return b->pal[r[x >> 3] >> (7 - (x & 7)) & 1] & 0xffffff; } return 0; }
- static void setpix(gobj *b, int x, int y, uint32_t v) { uint8_t *r = b->bits + (size_t)b->stride * (b->h > 0 ? b->h - 1 - y : y); switch (b->bpp) { case 32: ((uint32_t *)r)[x] = v; break; case 24: r[3*x] = v; r[3*x+1] = v >> 8; r[3*x+2] = v >> 16; break; case 16: ((uint16_t *)r)[x] = (v >> 19 & 31) << 10 | (v >> 11 & 31) << 5 | (v >> 3 & 31); break; case 1: if ((v & 0xffffff) == (b->pal[1] & 0xffffff)) r[x >> 3] |= 0x80 >> (x & 7); else r[x >> 3] &= ~(0x80 >> (x & 7)); break; case 8: { int best = 0, bd = 1 << 30; for (int i = 0; i < 256; i++) { uint32_t p = b->pal[i]; int dr = (int)(p >> 16 & 255) - (int)(v >> 16 & 255), dg = (int)(p >> 8 & 255) - (int)(v >> 8 & 255), db = (int)(p & 255) - (int)(v & 255), q = dr*dr + dg*dg + db*db; if (q < bd) { bd = q; best = i; } } r[x] = best; break; } } }
-@@ -148,7 +157,7 @@ G(GetDIBits, int, void *d, gobj *b, uint32_t s, uint32_t n, uint8_t *p, uint8_t
+-static void setpix(gobj *b, int x, int y, uint32_t v) { uint8_t *r = b->bits + (size_t)b->stride * (b->h > 0 ? b->h - 1 - y : y); switch (b->bpp) { case 32: ((uint32_t *)r)[x] = v; break; case 24: r[3*x] = v; r[3*x+1] = v >> 8; r[3*x+2] = v >> 16; break; case 16: ((uint16_t *)r)[x] = (v >> 19 & 31) << 10 | (v >> 11 & 31) << 5 | (v >> 3 & 31); break; case 1: if ((v & 0xffffff) == (b->pal[1] & 0xffffff)) r[x >> 3] |= 0x80 >> (x & 7); else r[x >> 3] &= ~(0x80 >> (x & 7)); break; case 8: { int best = 0, bd = 1 << 30; for (int i = 0; i < 256; i++) { uint32_t p = b->pal[i]; int dr = (int)(p >> 16 & 255) - (int)(v >> 16 & 255), dg = (int)(p >> 8 & 255) - (int)(v >> 8 & 255), db = (int)(p & 255) - (int)(v & 255), q = dr*dr + dg*dg + db*db; if (q < bd) { bd = q; best = i; } } r[x] = best; break; } } }
++static void setpix(gobj *b, int x, int y, uint32_t v) { uint8_t *r = b->bits + (size_t)b->stride * (b->h > 0 ? b->h - 1 - y : y); switch (b->bpp) { case 32: ((uint32_t *)r)[x] = b->own ? v : v & 0xffffff; break; case 24: r[3*x] = v; r[3*x+1] = v >> 8; r[3*x+2] = v >> 16; break; case 16: ((uint16_t *)r)[x] = (v >> 19 & 31) << 10 | (v >> 11 & 31) << 5 | (v >> 3 & 31); break; case 1: if ((v & 0xffffff) == (b->pal[1] & 0xffffff)) r[x >> 3] |= 0x80 >> (x & 7); else r[x >> 3] &= ~(0x80 >> (x & 7)); break; case 8: { int best = 0, bd = 1 << 30; for (int i = 0; i < 256; i++) { uint32_t p = b->pal[i]; int dr = (int)(p >> 16 & 255) - (int)(v >> 16 & 255), dg = (int)(p >> 8 & 255) - (int)(v >> 8 & 255), db = (int)(p & 255) - (int)(v & 255), q = dr*dr + dg*dg + db*db; if (q < bd) { bd = q; best = i; } } r[x] = best; break; } } }
+ static uint32_t bgr(uint32_t c) { return (c & 255) << 16 | (c & 0xff00) | (c >> 16 & 255); }
+ typedef struct { gobj b; gobj *real; } tgt;
+ static int tg(gdc *d, tgt *t) { if (!OK(d) || d->kind != 9) return 0; if (d->win) { uint32_t *px; int W, H; if (!w64_surface(w64_top(d->win), &px, &W, &H)) return 0; memset(&t->b, 0, sizeof t->b); t->b.kind = 1; t->b.w = W; t->b.h = -H; t->b.bpp = 32; t->b.stride = W * 4; t->b.bits = (uint8_t *)px; t->real = &t->b; d->dirty = 1; w64_surface_dirty(w64_top(d->win)); return 1; } if (!d->bmp || d->bmp->kind != 1) return 0; t->real = d->bmp; return 1; }
+@@ -124,11 +134,11 @@ static int tg(gdc *d, tgt *t) { if (!OK(d) || d->kind != 9) return 0; if (d->win
+ static uint32_t rop3(uint32_t op, uint32_t P, uint32_t S, uint32_t D) { uint8_t r = op >> 16; uint32_t o = 0; for (int i = 0; i < 8; i++) if (r >> i & 1) o |= (i & 4 ? P : ~P) & (i & 2 ? S : ~S) & (i & 1 ? D : ~D); return o; }
+ static uint32_t brpix(gdc *d, gobj *br, int x, int y) { if (!OK(br) || br->kind != 2) return 0; if (br->style == 100) return bgr(d->dcb); if (br->style == 3 && br->pat) { int w = br->pat->w, h = abs(br->pat->h); uint32_t v = pix(br->pat, ((x % w) + w) % w, ((y % h) + h) % h); if (br->pat->bpp == 1) return v & 0xffffff ? bgr(d->bk) : bgr(d->text); return v; } if (br->style >= 10) { int s = br->style - 10, on = s == 0 ? y % 8 == 4 : s == 1 ? x % 8 == 4 : s == 2 ? (x - y) % 8 == 0 : s == 3 ? (x + y) % 8 == 0 : s == 4 ? y % 8 == 4 || x % 8 == 4 : (x - y) % 8 == 0 || (x + y) % 8 == 0; return on ? bgr(br->color) : bgr(d->bk); } return bgr(br->color); }
+ int w64_rop_fill(gdc *d, int x, int y, int w, int h, gobj *br, uint32_t rop) { tgt t; if (!tg(d, &t)) return 0; if (OK(br) && br->kind == 2 && br->style == 1 && (rop == 0xf00021)) return 1; if (w < 0) { x += w; w = -w; } if (h < 0) { y += h; h = -h; } x += DX(d); y += DY(d); uint32_t solid = OK(br) && br->kind == 2 && br->style != 3 && br->style < 10 ? brpix(d, br, 0, 0) : 0; int fast = rop == 0xf00021 && t.real->bpp == 32 && OK(br) && br->kind == 2 && (br->style == 0 || br->style == 100); if (rop == 0xf00021 && OK(br) && br->style == 100) { solid = bgr(d->dcb); fast = t.real->bpp == 32; }
+-    PIECES(d, t, x, y, x + w, y + h) for (int Y = cy0; Y < cy1; Y++) { if (fast) { uint32_t *q = (uint32_t *)(t.real->bits + (size_t)t.real->stride * (t.real->h > 0 ? t.real->h - 1 - Y : Y)); for (int X = cx0; X < cx1; X++) q[X] = solid | 0xff000000; } else for (int X = cx0; X < cx1; X++) setpix(t.real, X, Y, rop3(rop, brpix(d, br, X, Y), 0, pix(t.real, X, Y))); } } return 1; }
++    PIECES(d, t, x, y, x + w, y + h) for (int Y = cy0; Y < cy1; Y++) { if (fast) { uint32_t *q = (uint32_t *)(t.real->bits + (size_t)t.real->stride * (t.real->h > 0 ? t.real->h - 1 - Y : Y)); uint32_t px = solid & 0xffffff; if (t.real->own) px |= 0xff000000; for (int X = cx0; X < cx1; X++) q[X] = px; } else for (int X = cx0; X < cx1; X++) setpix(t.real, X, Y, rop3(rop, brpix(d, br, X, Y), 0, pix(t.real, X, Y))); } } return 1; }
+ static int blit(gdc *d, int x, int y, int w, int h, gdc *sd, const gobj *b, int sx, int sy, int sw, int sh, uint32_t op) { tgt t; if (!tg(d, &t) || !b) return 0; if (!w || !h || !sw || !sh) return 1; int bx = x + DX(d), by = y + DY(d), fx = 0, fy = 0; if (w < 0) { bx += w; w = -w; fx = 1; } if (h < 0) { by += h; h = -h; fy = 1; } if (sw < 0) { sx += sw; sw = -sw; fx ^= 1; } if (sh < 0) { sy += sh; sh = -sh; fy ^= 1; }
+     gobj *copy = 0; if (b == t.real || b->bits == t.real->bits) { copy = bmp(sw, -sh, 32); for (int v = 0; v < sh; v++) for (int u = 0; u < sw; u++) ((uint32_t *)copy->bits)[(size_t)v * sw + u] = pix(b, sx + u, sy + v); b = copy; sx = sy = 0; }
+     int mono = b->bpp == 1 && t.real->bpp != 1, tomono = b->bpp != 1 && t.real->bpp == 1; uint32_t fg = bgr(d->text), bg = bgr(d->bk), key = sd ? bgr(sd->bk) : 0xffffff; int one = w == sw && h == sh && !fx && !fy, fast = one && op == 0xcc0020 && b->bpp == 32 && t.real->bpp == 32;
+-    PIECES(d, t, bx, by, bx + w, by + h) for (int Y = cy0; Y < cy1; Y++) { int v = Y - by; if (fy) v = h - 1 - v; int SY = sy + (one ? v : (int)((int64_t)v * sh / h)); if (fast && SY >= 0 && SY < abs(b->h)) { uint32_t *q = (uint32_t *)(t.real->bits + (size_t)t.real->stride * (t.real->h > 0 ? t.real->h - 1 - Y : Y)); const uint32_t *s = (const uint32_t *)(b->bits + (size_t)b->stride * (b->h > 0 ? b->h - 1 - SY : SY)); int a = cx0, z = cx1; if (sx + a - bx < 0) a = bx - sx; if (sx + z - bx > b->w) z = b->w - sx + bx; if (z > a) memcpy(q + a, s + sx + a - bx, 4 * (z - a)); continue; }
++    PIECES(d, t, bx, by, bx + w, by + h) for (int Y = cy0; Y < cy1; Y++) { int v = Y - by; if (fy) v = h - 1 - v; int SY = sy + (one ? v : (int)((int64_t)v * sh / h)); if (fast && SY >= 0 && SY < abs(b->h)) { uint32_t *q = (uint32_t *)(t.real->bits + (size_t)t.real->stride * (t.real->h > 0 ? t.real->h - 1 - Y : Y)); const uint32_t *s = (const uint32_t *)(b->bits + (size_t)b->stride * (b->h > 0 ? b->h - 1 - SY : SY)); int a = cx0, z = cx1; if (sx + a - bx < 0) a = bx - sx; if (sx + z - bx > b->w) z = b->w - sx + bx; if (z > a) { memcpy(q + a, s + sx + a - bx, 4 * (z - a)); if (!t.real->own) for (int i = a; i < z; i++) q[i] &= 0xffffff; } continue; }
+         for (int X = cx0; X < cx1; X++) { int u = X - bx; if (fx) u = w - 1 - u; int SX = sx + (one ? u : (int)((int64_t)u * sw / w)); uint32_t s = pix(b, SX, SY); if (mono) s = (s & 0xffffff) == (b->pal[1] & 0xffffff) ? bg : fg; else if (tomono) s = (s & 0xffffff) == key ? 0xffffff : 0; setpix(t.real, X, Y, op == 0xcc0020 ? s : rop3(op, (op >> 16 & 15) != (op >> 20 & 15) ? brpix(d, d->br, X, Y) : 0, s, pix(t.real, X, Y))); } } }
+     if (copy) { free(copy->bits); free(copy); } return 1; }
+ int w64_screen_pixels(uint32_t **px, int *W, int *H);
+@@ -148,7 +158,7 @@ G(GetDIBits, int, void *d, gobj *b, uint32_t s, uint32_t n, uint8_t *p, uint8_t
  G(GetBitmapBits, int, gobj *b, int n, void *p) { int k = b->stride * abs(b->h); if (n < k) k = n; memcpy(p, b->bits, k); return k; }
  G(SetBitmapBits, uint32_t, gobj *b, uint32_t n, const void *p) { uint32_t k = b->stride * abs(b->h); if (n < k) k = n; memcpy(b->bits, p, k); return k; }
  G(GetPixel, uint32_t, gdc *d, int x, int y) { tgt t; if (!src(d, &t)) return ~0u; x += DX(d); y += DY(d); if (x < 0 || y < 0 || x >= t.real->w || y >= abs(t.real->h)) return ~0u; return bgr(pix(t.real, x, y)); }
@@ -1914,7 +1943,7 @@ index 5ab5d70..7f5553a 100644
  G(SetPixelV, int, gdc *d, int x, int y, uint32_t c) { w_gdi32_SetPixel(d, x, y, c); return 1; }
  static uint32_t over(uint32_t s, uint32_t d, uint32_t a) { uint32_t o = 0; for (int k = 0; k < 24; k += 8) { uint32_t v = (s >> k & 255) + ((d >> k & 255) * (255 - a) + 127) / 255; if (v > 255) v = 255; o |= v << k; } return o | (a + ((d >> 24) * (255 - a) + 127) / 255) << 24; }
  static int ablend(gdc *d, int x, int y, int w, int h, gdc *s, int sx, int sy, int sw, int sh, uint32_t bf) { tgt t, q; if (!tg(d, &t) || !src(s, &q) || w <= 0 || h <= 0) return 0; uint32_t ca = bf >> 16 & 255, pa = bf >> 24 & 1; x += DX(d); y += DY(d); sx += DX(s); sy += DY(s); PIECES(d, t, x, y, x + w, y + h) for (int Y = cy0; Y < cy1; Y++) for (int X = cx0; X < cx1; X++) { uint32_t v = pix(q.real, sx + (int)((int64_t)(X - x) * sw / w), sy + (int)((int64_t)(Y - y) * sh / h)), a = pa ? v >> 24 : 255, o = 0; for (int k = 0; k < 24; k += 8) o |= ((v >> k & 255) * ca / 255) << k; setpix(t.real, X, Y, over(o, pix(t.real, X, Y), a * ca / 255)); } } return 1; }
-@@ -202,7 +211,8 @@ G(Rectangle, int, gdc *d, int a, int b, int c, int e) { if (!OK(d)) return 0; w6
+@@ -202,7 +212,8 @@ G(Rectangle, int, gdc *d, int a, int b, int c, int e) { if (!OK(d)) return 0; w6
  static int text(gdc *d, int x, int y, uint32_t fl, const int32_t *rc, const uint16_t *s, int n, const int32_t *dx) { if (!OK(d)) return 0; gobj *f = cur(d); tgt t; gobj bb = {2}; bb.color = d->bk; if ((fl & 2) && rc) w64_rop_fill(d, rc[0], rc[1], rc[2] - rc[0], rc[3] - rc[1], &bb, 0xf00021); if (n <= 0 || !s) return 1;
      CGGlyph *g = malloc(n * 2); CGPoint *pt = malloc(n * sizeof *pt); if (fl & 0x10) memcpy(g, s, n * 2); else glyphs(f, s, n, g); int tw = 0; for (int i = 0; i < n; i++) tw += dx ? dx[fl & 0x2000 ? 2 * i : i] : adv(f, g[i]); if (d->align & 1) { x = d->x; y = d->y; if (!(d->align & 6)) d->x += tw; } if ((d->align & 6) == 6) x -= tw / 2; else if (d->align & 2) x -= tw; int base = (d->align & 24) == 24 ? y : d->align & 8 ? y - f->desc : y + f->asc;
      if (d->bkmode == 2 && !(fl & 2)) w64_rop_fill(d, x, base - f->asc, tw, f->asc + f->desc, &bb, 0xf00021);
