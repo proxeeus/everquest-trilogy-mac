@@ -1,0 +1,98 @@
+# Technical notes
+
+Addresses are those of the original modules. File names are in DAISY (`runtime/`, `w64/`) after the patch.
+
+## What was fixed or added, and why
+1. A Windows NULL was a non-NULL pointer on arm64 (`P(0)`, pe2.h).
+2. Freeing or decommitting 4 KB pages could wipe neighbours on 16 KB pages (lowheap.c, k32_core.c, sys_more.c).
+3. No Direct3D 7: new `runtime/d3d7.m`, drawn by Metal into DirectDraw surfaces; mip chains, z-buffers, caps in ddraw.m.
+4. Modal dialogs did not cancel mouse capture, so the licence buttons ignored clicks (menu.h, win.h).
+5. Guest addresses used as host pointers (w32glue.m main module, ddraw.m window).
+6. Callbacks to Windows functions, such as DefWindowProcA as a window procedure (loader.c).
+7. Full-screen DirectDraw did not show or size its window (win.h, user32.m, ddraw.m).
+8. Flips of system-memory primaries swapped instead of copying: the login flicker (ddraw.m).
+9. Missing old Windows functions, in the new `runtime/oldapi.c`. OpenFile mattered most: the client opens its own running
+   .exe for writing as a tamper check, and only a failure is a pass. The stub returned 0, which gave error 1017.
+10. Fonts, as Windows sizes and draws them (font.m, draw.h). The size for a line height comes from the font's VDMX table
+    (Arial at 20 is 17 pixels an em; at 18 its strokes double and thin text looks bold). Widths and unsmoothed shapes
+    come from the font's own instructions, run by FreeType (Homebrew's, linked in: `DAISY_FREETYPE` in build.sh).
+    `lfQuality` 3 means no smoothing, and `NoFontShadow=1` in `client/eqw2.ini` forces that for every
+    CreateFontIndirectA font, exactly as the `NoFontShadow` hook (a patched wsock32.dll) does on Windows. `tests/fonts/run.sh` compares
+    chat lines with a Windows screenshot: 1 to 5 pixels differ per line.
+11. Pointer: hidden over a full-screen game's window, and the game's own pointer follows it exactly. With the right
+    button held the raw motion is used (user32.m, and `runtime/eqclient.c`, which holds EQ addresses).
+12. CLSID_DirectSound through COM; a minimal Direct3D Retained Mode (scene and camera only); absent MIDI, CD and aux
+    devices answer with errors (client_misc.c, oldapi.c). Music is synthesised by Miles from synthusr.dls.
+13. The primary sound buffer reports the format it was set to. Told 44.1 kHz after setting 22 kHz, Miles played every
+    sample twice, a harsh edge on all music. Four-point interpolation instead of a straight line (dsound.c).
+    `PE2_SND_DUMP=<file>` records the mixer; `tests/av/analyse.py` looks for jumps, repeats and gaps in it.
+
+A stub that returns 0 tells Windows code "success". That caused both error 1017 and a crash, so give a missing function
+its real failure value. `tests/av/run.sh` tests text, 3D sound and music without logging in.
+
+14. Colours given by palette number (`0x010000nn`, PALETTEINDEX) are looked up in Windows' 20 standard colours. The game
+    asks for most of its text that way (15 yellow, 10 nearly white) and it came out black (draw.h). "Default" text (colour 0) is white in the
+    full-screen view and black on parchment by the game's own choice (0040be28), so compare like with like.
+
+15. The 3D sound distance factor (EverQuest sets 0.3) was applied to distances but not to ranges, so every effect was
+    heard over three times too near. It only belongs to Doppler shift (dsound.c; avtest measures it).
+
+16. DuplicateHandle gave the same handle back instead of a new one. The archive reader reads a block, duplicates its file
+    and closes the first, which closed both; each sound longer than 8,192 bytes was then its first 0.37 s repeated
+    (proven by comparing a recorded session with spell_4.wav). Now every duplicate is a handle of its own, and files
+    share their position (k32_core.c, k32_files.c; avtest "DUP"). Confirmed by ear and in a recording.
+
+## Known gaps and tracing
+To trace a problem, add these to LSEnvironment in mkapp.sh and take them out afterwards: `PE2_TRACE=1` (files, modules),
+`PE2_TRACE_SND=1` (each sound with its time and distance), `PE2_SND_DUMP=<file>` (the mixer's output, 20 MB a minute),
+`DAISY_DD_TRACE=1` (surfaces and 3D), `W64_TRACE=1` (windows). All are off.
+
+Other gaps: DirectMusic and EAX (the game goes on without them), gamma, full-screen display, high CPU use.
+
+# How the client is made
+
+Measured on the client built 21 August 2001.
+
+## Studying it yourself
+`scripts/analyze.sh` imports the three modules from `orig/` (put copies of them there) into Ghidra and lists every
+function in `out/`. `scripts/ExportC.java` writes decompiled C there, and `scripts/fn.py <module> <address>` prints one
+function. `scripts/pfs.py` lists and unpacks the game's archives. All of that output is derived from the game: keep it
+to yourself.
+
+## Code size
+| Module | Role | Functions | Code bytes |
+|---|---|---|---|
+| eqgame.exe | game, network, UI, sound | 3,240 | 1,128,887 |
+| eqgfx_dx7.dll | 3D engine | 2,169 | 452,706 |
+| eqmain.dll | login and server select | 1,117 | 229,368 |
+| Total | | 6,526 | 1,810,961 |
+
+Counts include statically linked library code (VC6 C runtime, zlib inflate 1.1.2, libxml2). Ghidra only labelled 116
+library functions, so the real library share is larger and not yet measured.
+No debug symbols. Linker 6.0 (Visual C++ 6). The 12 largest eqgame functions hold 273,270 bytes (24%); the biggest
+is `0046eba7` at 52,368 bytes.
+
+## Renderer (eqgfx_dx7.dll)
+- Interfaces: IDirectDraw7, IDirect3D7, HAL / TnL HAL / RGB devices.
+- IDirect3DDevice7 pointer lives at `0x100fba6c`. Calls traced through it use 11 methods: Release, BeginScene, EndScene,
+  Clear, Set/GetViewport, SetRenderState, DrawPrimitive, DrawIndexedPrimitive, SetTexture, SetTextureStageState.
+  This is a lower bound: calls through pointers held elsewhere are not traced.
+- Vertex format where visible is `0x1c4` (XYZRHW, diffuse, specular, 1 texture): the CPU does transform and lighting.
+- 3DNow! code is confined to `0x10051xxx`. Assumed, not verified, to be skipped on CPUs without 3DNow!.
+- IDirectDraw7 pointer: `0x100fba2c`.
+
+## Other dependencies
+- eqgame: winsock 1.1, DirectInput, DirectSound3D (EAX), Miles (mss32, MIDI music), MCI, GDI text, one call to
+  Direct3DRMCreate (thunk `0x501480`).
+- eqmain: DirectDraw 7 in 2D, DirectInput, DirectSound, Smacker video. No Direct3D.
+- Some installs carry a custom `wsock32.dll` that only hooks CreateFontIndirectA for the `NoFontShadow` option. `eqw.*` is a
+  windowed-mode hook. D3D8/9, D3DImm and DDraw are dgVoodoo. A Mac build needs none of these DLLs, but
+  it does reproduce `NoFontShadow`.
+
+## DAISY as a base (github.com/nullmoth/daisy), as found before the changes above
+- Ahead-of-time x86 to ARM64 rewriter with its own Mac runtime. PolyForm Noncommercial. Repo created 2026-11-28.
+- Has: DirectDraw 1-7 (2D), D3D9 with pre-transformed vertices, wsock32, DirectInputCreateA, DirectSound, GDI, windows.
+- Lacks: every IDirect3D interface up to 7 (stated in `runtime/ddraw.m`), Direct3DRMCreate, MCI, and at most about 30
+  of the 336 system functions the client imports (name match, approximate).
+- 3DNow! is "named and stopped" per its release notes; may need a workaround.
+- Contains MIT-licensed wine-mono files under `w64/wmpn/`, for .NET WPF programs only, compiled out for native ones.

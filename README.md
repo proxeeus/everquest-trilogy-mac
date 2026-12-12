@@ -1,0 +1,82 @@
+# EverQuest Trilogy, native on Apple silicon
+
+The 2001 EverQuest client (`eqgame.exe`, built 21 August 2001) running as a native Mac app: no Wine, no CrossOver, no
+virtual machine, no Rosetta. It is for playing on your own or a private EQEmu-type server with your own copy of the game.
+
+**No game files are in this repository, and none may be added.** The setup script builds the app on your Mac from your
+own game folder.
+
+## What it is
+
+The client's source code was never released, and this is not a remake. Three parts make the app:
+
+| Part | Where it comes from |
+|---|---|
+| The game: `eqgame.exe` and its login, 3D engine, sound, music and video modules | Your copy. The original Intel machine code, translated once, ahead of time, into Apple silicon code |
+| The translator and most of "Windows on the Mac" | [DAISY](https://github.com/nullmoth/daisy) by NullMoth Systems |
+| What DAISY lacked or got wrong for this game | This repository: `patches/daisy-eq.patch`, about 950 lines |
+
+The patch adds a Direct3D 7 layer drawn by Metal (`runtime/d3d7.m`), text sized and shaped as Windows does it, a set of
+older Windows functions (`runtime/oldapi.c`), a pointer that follows the Mac's (`runtime/eqclient.c`), and fixes to
+memory, files, windows, 2D graphics and sound. Each is explained in [docs/TECHNICAL.md](docs/TECHNICAL.md).
+
+## What it needs
+
+**To play**, once built: an Apple silicon Mac with the macOS version it was built on or later, and this folder where it was built. The app uses
+only frameworks that come with macOS (Metal, Cocoa, Core Text, Core Audio and others). FreeType and libpng are inside it.
+It plays the copy of the game in `client/`.
+
+**To build:**
+
+| Needed | For | Get it |
+|---|---|---|
+| Your EverQuest Trilogy folder | the game itself | your own copy |
+| Apple's command line tools | compiler | `xcode-select --install` |
+| Python 3.12 or later | the translator | `brew install python@3.13` |
+| Capstone 5.0.9 | reading Intel code | fetched by `setup.sh` |
+| FreeType, libpng | Windows-style text | `brew install freetype libpng` |
+| DAISY, commit `ad7f83d` | translator and runtime | fetched by `setup.sh` |
+
+Only for the tests: `brew install mingw-w64`. Only for studying the client: `brew install ghidra`.
+
+Homebrew's FreeType is made for the macOS it is installed on, which is why the app needs that version or later. Built
+without it (`DAISY_FREETYPE= ./setup.sh ...`) the app targets macOS 13, with less exact text. Only macOS 15.5 on an
+M2 Pro has been tried.
+
+## Build and play
+
+```sh
+./setup.sh "/path/to/EverQuest Trilogy"
+open "EverQuest Trilogy.app"
+```
+
+The first build takes a few minutes. Your game folder is only read. The server is the one in your `eqhost.txt`, and the
+app starts the client with `patchme` by itself. Settings changed in the game are kept in `client/`.
+
+## State
+
+| Works | Not tried yet | Missing |
+|---|---|---|
+| Login, server and character select | Zoning, combat, long sessions | Full screen (it plays in a window) |
+| The world in 3D, chat, name plates | Other versions of the client | EAX, DirectMusic, gamma |
+| Sound effects and music | Other Macs and macOS versions | Low processor use: about 1.5 cores now |
+
+## Folders
+
+- `setup.sh`: everything above, from nothing
+- `patches/daisy-eq.patch`: all changes to DAISY. After editing `daisy/`, run `scripts/savepatch.sh`
+- `scripts/`: `build.sh`, `mkapp.sh`, `launch.sh` (both, then open), and tools for studying the client
+- `tests/av/run.sh`: text, colours, sound, music and file handles, with no login. `tests/fonts/run.sh <screenshot.bmp>`:
+  chat text against a Windows screenshot, pixel by pixel
+- `docs/TECHNICAL.md`: how the client works, every fix and why, known gaps, how to trace a problem
+
+`client/`, `daisy/`, `build/`, `venv/` and the app are made on your Mac and ignored by git, which takes only the files
+named in `.gitignore`.
+
+## Licences
+
+- `patches/daisy-eq.patch` is a change to DAISY and is under DAISY's licence, the PolyForm Noncommercial License 1.0.0
+  ([LICENSE-DAISY.md](LICENSE-DAISY.md)). **An app built with it is for noncommercial use only.**
+  Required Notice: Copyright (c) 2026 NullMoth Systems (https://nullmothsystems.com)
+- EverQuest and its files belong to their owners. This project is not connected with or endorsed by them. The converted
+  app contains the game: do not share it.

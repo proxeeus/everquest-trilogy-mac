@@ -1,0 +1,22 @@
+# Nothing is committed unless it is named here. This folder also holds a copy of the game, code decompiled from it and
+# the converted app: those belong to the game's owner and must never be published.
+/*
+!/.gitignore
+!/README.md
+!/LICENSE-DAISY.md
+!/setup.sh
+!/docs/
+!/patches/
+!/scripts/
+!/tests/
+# built by the tests
+/tests/av/game*/
+/tests/av/run*/
+/tests/av/build*/
+/tests/fonts/rend
+__pycache__/
+*.exe
+*.dll
+*.bmp
+.DS_Store
+!/tests/av/run.sh
