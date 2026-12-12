@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""measure.py [<minutes to wait>]: once the client has entered a zone from now on, its processor use and what each
+"""measure.py [now | <minutes to wait>]: in the zone the client is in, or once it has entered one from now on, its processor use and what each
 thread spends it on. Settles for 20 seconds first, so loading is not counted."""
 import os, re, subprocess, sys, time
-D = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'); t0 = time.time(); end = t0 + 60 * float(sys.argv[1] if len(sys.argv) > 1 else 20)
+D = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'); now = sys.argv[1:] == ['now']; t0 = 0 if now else time.time(); end = time.time() + 60 * (1 if now else float(sys.argv[1] if len(sys.argv) > 1 else 20))
 run = lambda *a: subprocess.run(a, capture_output=True, text=True).stdout
 def pid(): p = run('pgrep', '-x', 'eqgame').split(); return p[-1] if p else None
 def zone():      # the last zone entered after t0
