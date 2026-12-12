@@ -1,0 +1,905 @@
+/* Windows, messages, keyboard, mouse and raw input of 64-bit programs, on Cocoa. The program's main thread is the Mac main thread. */
+#include "w64.h"
+#import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+typedef WINAPI64 int64_t (*wndproc)(void *, uint32_t, uint64_t, int64_t);
+typedef struct { void *h; uint32_t m, pad; uint64_t w; int64_t l; uint32_t t; int32_t x, y; } msg64;
+typedef struct { int min, max, page, pos, track, drag; } sbar; struct gobj; struct gdc;
+typedef struct w64win { uint32_t magic; NSWindow *win; wndproc proc; int lcw, lch, lcset;   /* lc*: the client size the last WM_SIZE said */ uint32_t style, ex, cs; char cls[64]; int shown; uint32_t tid; int msgonly; struct w64win *parent, *owner, *kid, *next, *lastf; int rx, ry, rw, rh; uint16_t *t16; uint64_t id; void *inst; uint8_t *xb; int nx, klass, ansi; int64_t ud; struct gobj *br; struct gobj *font; struct gdc *ownDC; int dirty, erase, ncdirty, whole, dying, clear, trk, extra, cblis; int32_t dr[4]; sbar sb[2]; int sbon[2]; void *ctl; struct hm *menu; void *subs, *subold;
+    int lazy, lx, ly, lw, lh; uint32_t lstyle; } w64win;   /* lazy: a hidden top-level window made off the main thread has no NSWindow until shown (win.h mkns) */
+#define NWIN 8192
+#include <wctype.h>
+#include <ctype.h>
+void *w64_native_fn(const char *, const char *); extern const w64_mod *w64_main; static const uint8_t *w_base(void) { return (const uint8_t *)(w64_main ? w64_main->base : 0); }
+static w64win *g_w[NWIN]; static int g_nw; static msg64 g_q[4096]; static uint32_t g_qr, g_qw; static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER; static int g_quit = -1; static uint8_t g_key[256]; static double g_mx, g_my; static int g_hide, g_raw; static w64win *g_focus;
+static struct { int32_t dx, dy; uint32_t btn, wheel, vk, scan, up, kind; } g_rawq[256]; static uint32_t g_rawn;
+#define U(n, r, ...) W64(user32, n, r, __VA_ARGS__)
+#define BOTH(n, r, args, body) W64(user32, n##A, r, args) body W64(user32, n##W, r, args) body
+extern int w64_plugin_mode;   /* plugwin.h */
+static uint32_t g_qt[4096]; static pthread_cond_t g_qc = PTHREAD_COND_INITIALIZER; static uint32_t g_quit_t;
+static uint32_t self(void) { uint8_t *t = w64_teb(); return t ? *(uint32_t *)(t + DAISY_W32_TID) : 0; }
+/* the thread's last error: at 0x68 in the 64-bit thread block, 0x34 in the 32-bit one (DAISY_W32) */
+static void u32err(uint32_t e) { uint8_t *t = w64_teb(); if (!t) return;
+#ifdef DAISY_W32
+    *(uint32_t *)(t + 0x34) = e;
+#else
+    *(uint32_t *)(t + 0x68) = e;
+#endif
+}
+static int g_tcur_on; static int32_t g_tcur[2];   /* a test run's pointer (the test hook's "c"): the real one stays where the user has it */
+/* Cocoa lives on the Mac main thread; the program runs on its own threads */
+static void on_main(void (^b)(void)) { if (pthread_main_np()) b(); else dispatch_sync(dispatch_get_main_queue(), b); }
+/* The Mac main thread waits for messages inside Cocoa (main_pump: nextEventMatchingMask for up to 10 ms), where a
+   condition broadcast never reaches it: each message another thread posted or sent to it waited out the rest of the
+   10 ms (1000 Control.Invoke calls from a worker took 10 s). A message for it now wakes it with an application-defined
+   event (Cocoa's wait) and a run-loop wake-up (a wait in the run loop); one is enough until it next runs. */
+static uint32_t g_main_tid; static int g_wakeq;
+static void wake_main(void) { if (pthread_main_np() == 1) return; CFRunLoopWakeUp(CFRunLoopGetMain()); if (!NSApp || __atomic_exchange_n(&g_wakeq, 1, __ATOMIC_ACQ_REL)) return;
+    @autoreleasepool { NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0x5744 data1:0 data2:0]; if (e) [NSApp postEvent:e atStart:NO]; else __atomic_store_n(&g_wakeq, 0, __ATOMIC_RELEASE); } }
+static void wake_for(uint32_t tid) { if (!tid || tid == g_main_tid) wake_main(); }
+static void postt(uint32_t tid, w64win *w, uint32_t m, uint64_t wp, int64_t lp) { wake_for(tid); pthread_mutex_lock(&g_m); if (g_qw - g_qr < 4096) { g_qt[g_qw % 4096] = tid; msg64 *x = &g_q[g_qw++ % 4096]; x->h = w; x->m = m; x->w = wp; x->l = lp; x->t = (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000); x->x = (int)g_mx; x->y = (int)g_my; } else fprintf(stderr, "user32: message queue full\n"); pthread_cond_broadcast(&g_qc); pthread_mutex_unlock(&g_m); void w64_wake(void); w64_wake(); }
+static void post(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (w && m == 0x200) { pthread_mutex_lock(&g_m); for (uint32_t i = g_qr; i != g_qw; i++) { msg64 *x = &g_q[i % 4096]; if (x->h == w && x->m == m && (i + 1 == g_qw)) { x->w = wp; x->l = lp; x->x = (int)g_mx; x->y = (int)g_my; pthread_mutex_unlock(&g_m); return; } } pthread_mutex_unlock(&g_m); } postt(w ? w->tid : self(), w, m, wp, lp); }
+static int quit_take(uint32_t me, int rm, int *code); W64_LINK WINAPI64 void w_user32_PostQuitMessage(int c);
+/* a message sent to another thread's window runs on that thread, when it next looks at its messages */
+typedef struct sreq { struct sreq *next; w64win *w; uint32_t m; uint64_t wp; int64_t lp, res; int done, abandoned; } sreq; static sreq *g_sr;
+/* a request whose sender stopped waiting (SendMessageTimeout ran out) is freed by the thread that ran it */
+static void drain(void) { uint32_t me = self(); for (;;) { pthread_mutex_lock(&g_m); sreq **p = &g_sr; while (*p && (*p)->w->tid != me) p = &(*p)->next; sreq *q = *p; if (q) *p = q->next; pthread_mutex_unlock(&g_m); if (!q) return; q->res = q->w->proc ? WCALL(q->w->proc, q->w, q->m, q->wp, q->lp) : 0; pthread_mutex_lock(&g_m); if (q->abandoned) free(q); else { q->done = 1; pthread_cond_broadcast(&g_qc); } pthread_mutex_unlock(&g_m); } }
+static void qwait(int ms) { struct timespec ts = {0, ms * 1000000}; pthread_cond_timedwait_relative_np(&g_qc, &g_m, &ts); }
+/* A message sent to another thread's window waits for that thread to run it, serving messages sent to this one
+   meanwhile, as on Windows. It gives up (0, *ok = 0) when the target thread has ended (Windows answers 0 then; it
+   waited forever) or after ms (SendMessageTimeout: ERROR_TIMEOUT). */
+int w64_tid_state(uint32_t tid);   /* k32.c: 1 running, 0 ended, -1 not a thread DAISY started */
+static uint64_t nowms(void);
+static int64_t wsend_t(w64win *w, uint32_t m, uint64_t wp, int64_t lp, uint32_t ms, int *ok) { if (ok) *ok = 1; if (!w || !w->proc) return 0; uint32_t me = self(); if (!w->tid || w->tid == me) return WCALL(w->proc, w, m, wp, lp); if (!me) { postt(w->tid, w, m, wp, lp); return 0; }
+    sreq *q = calloc(1, sizeof *q); if (!q) { if (ok) *ok = 0; return 0; } q->w = w; q->m = m; q->wp = wp; q->lp = lp; uint64_t end = ms == ~0u ? ~0ull : nowms() + ms; uint32_t tid = w->tid;
+    pthread_mutex_lock(&g_m); sreq **p = &g_sr; while (*p) p = &(*p)->next; *p = q; pthread_cond_broadcast(&g_qc); pthread_mutex_unlock(&g_m); wake_for(tid); pthread_mutex_lock(&g_m);
+    for (int k = 0; !q->done; k++) { pthread_mutex_unlock(&g_m); drain(); pthread_mutex_lock(&g_m); if (q->done) break;
+        if ((k % 10 == 9 && w64_tid_state(tid) == 0) || nowms() >= end) {
+            sreq **r = &g_sr; while (*r && *r != q) r = &(*r)->next;
+            if (*r) { *r = q->next; free(q); } else q->abandoned = 1;   /* running on the target now: it frees it */
+            pthread_mutex_unlock(&g_m); if (ok) *ok = 0; u32err(nowms() >= end ? 1460 : 1400); return 0; }
+        qwait(10); }
+    int64_t res = q->res; free(q); pthread_mutex_unlock(&g_m); return res; }
+static int64_t wsend(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { return wsend_t(w, m, wp, lp, ~0u, 0); }
+@interface W64View : NSView @end
+@implementation W64View
+- (BOOL)acceptsFirstResponder { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
+- (void)keyDown:(NSEvent *)e {}
+@end
+@interface W64Win : NSWindow @end
+@implementation W64Win
+- (BOOL)canBecomeKeyWindow { return YES; }
+- (BOOL)canBecomeMainWindow { return YES; }
+@end
+@interface W64Del : NSObject <NSWindowDelegate> { @public w64win *w; } @end
+@implementation W64Del
+- (BOOL)windowShouldClose:(id)s { post(w, 0x10, 0, 0); return NO; }
+- (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); post(w, 0x7fe0, 0, 0); }
+- (void)quitw:(id)s { post(w, 0x10, 0, 0); }
+- (void)windowDidResignKey:(id)n { memset(g_key, 0, 256); post(w, 6, 0, 0); if (![NSApp isActive]) post(w, 0x1c, 0, 0); }
+- (void)moved { NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int x = c.origin.x, y = w64_screen().height - c.origin.y - c.size.height; post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y, (int64_t)((uint64_t)(uint32_t)(int)c.size.width << 32 | (uint32_t)(int)c.size.height)); }
+- (void)windowDidResize:(id)n { [self moved]; }
+- (void)windowDidMove:(id)n { [self moved]; }
+@end
+/* Mac key code -> {virtual key, scan code}; scan bit 0x100 = extended */
+static const uint16_t km[128][2] = {[0]={'A',0x1e},[1]={'S',0x1f},[2]={'D',0x20},[3]={'F',0x21},[4]={'H',0x23},[5]={'G',0x22},[6]={'Z',0x2c},[7]={'X',0x2d},[8]={'C',0x2e},[9]={'V',0x2f},[11]={'B',0x30},[12]={'Q',0x10},[13]={'W',0x11},[14]={'E',0x12},[15]={'R',0x13},[16]={'Y',0x15},[17]={'T',0x14},[18]={'1',2},[19]={'2',3},[20]={'3',4},[21]={'4',5},[22]={'6',7},[23]={'5',6},[24]={0xbb,0xd},[25]={'9',0xa},[26]={'7',8},[27]={0xbd,0xc},[28]={'8',9},[29]={'0',0xb},[30]={0xdd,0x1b},[31]={'O',0x18},[32]={'U',0x16},[33]={0xdb,0x1a},[34]={'I',0x17},[35]={'P',0x19},[36]={0xd,0x1c},[37]={'L',0x26},[38]={'J',0x24},[39]={0xde,0x28},[40]={'K',0x25},[41]={0xba,0x27},[42]={0xdc,0x2b},[43]={0xbc,0x33},[44]={0xbf,0x35},[45]={'N',0x31},[46]={'M',0x32},[47]={0xbe,0x34},[48]={9,0xf},[49]={0x20,0x39},[50]={0xc0,0x29},[51]={8,0xe},[53]={0x1b,1},[54]={0x5c,0x15c},[55]={0x5b,0x15b},[56]={0xa0,0x2a},[57]={0x14,0x3a},[58]={0xa4,0x38},[59]={0xa2,0x1d},[60]={0xa1,0x36},[61]={0xa5,0x138},[62]={0xa3,0x11d},[65]={0x6e,0x53},[67]={0x6a,0x37},[69]={0x6b,0x4e},[75]={0x6f,0x135},[76]={0xd,0x11c},[78]={0x6d,0x4a},[82]={0x60,0x52},[83]={0x61,0x4f},[84]={0x62,0x50},[85]={0x63,0x51},[86]={0x64,0x4b},[87]={0x65,0x4c},[88]={0x66,0x4d},[89]={0x67,0x47},[91]={0x68,0x48},[92]={0x69,0x49},[96]={0x74,0x3f},[97]={0x75,0x40},[98]={0x76,0x41},[99]={0x72,0x3d},[100]={0x77,0x42},[101]={0x78,0x43},[103]={0x7a,0x57},[109]={0x79,0x44},[111]={0x7b,0x58},[114]={0x2d,0x152},[115]={0x24,0x147},[116]={0x21,0x149},[117]={0x2e,0x153},[118]={0x73,0x3e},[119]={0x23,0x14f},[120]={0x71,0x3c},[121]={0x22,0x151},[122]={0x70,0x3b},[123]={0x25,0x14b},[124]={0x27,0x14d},[125]={0x28,0x150},[126]={0x26,0x148}};
+static void rawpush(int kind, int dx, int dy, uint32_t btn, uint32_t wheel, uint32_t vk, uint32_t sc, int up) { if (!(g_raw & (kind ? 2 : 1))) return; uint32_t i = g_rawn++ % 256; g_rawq[i].kind = kind; g_rawq[i].dx = dx; g_rawq[i].dy = dy; g_rawq[i].btn = btn; g_rawq[i].wheel = wheel; g_rawq[i].vk = vk; g_rawq[i].scan = sc; g_rawq[i].up = up; post(g_focus, 0xff, 0, 0x1000 + i); }
+/* every key, button, motion and wheel step, for a DirectInput that keeps its own state (a 32-bit program on this window
+   layer, runtime/w32glue.m: TrackMania's menus read the mouse buttons through DirectInput and saw no click). kind 0 key
+   (a = DirectInput key code, b = down), 1 button (a = 0 left, 1 right, 2 middle; b = down), 2 motion (a, b = dx, dy),
+   3 wheel (a = delta) */
+void (*w64_input_tap)(int kind, int a, int b);
+static uint8_t g_tog[256];   /* the toggle bit of each key, flipped by each press */
+static uint8_t g_code[256]; static void keyev(w64win *w, int code, int down, int rep) { uint32_t vk = km[code & 127][0], sc = km[code & 127][1]; if (!vk) return; if (w64_input_tap) w64_input_tap(0, (int)((sc & 0xff) | (sc > 0xff ? 0x80 : 0)), down); g_code[vk & 255] = code & 127; uint32_t g = vk >= 0xa0 && vk <= 0xa1 ? 0x10 : vk >= 0xa2 && vk <= 0xa3 ? 0x11 : vk >= 0xa4 && vk <= 0xa5 ? 0x12 : vk; if (down && !g_key[vk]) { g_tog[vk] ^= 1; if (g != vk) g_tog[g] ^= 1; } g_key[vk] = down ? 0x80 : 0; if (g != vk) { uint32_t l = g == 0x10 ? 0xa0 : g == 0x11 ? 0xa2 : 0xa4; g_key[g] = (g_key[l] | g_key[l + 1]) & 0x80; } int sys = g == 0x12 || (g_key[0x12] && g != 0x11); rawpush(1, 0, 0, 0, 0, g, sc, !down); post(w, (sys ? 0x104 : 0x100) + !down, g, 1 | (int64_t)(sc & 0xff) << 16 | (int64_t)(sc >> 8) << 24 | (rep ? 1ll << 30 : 0) | (down ? 0 : 3ll << 30)); }
+static void mouse(w64win *w, uint32_t m, int vk, int down, uint32_t rbtn, uint64_t extra) { if (vk) g_key[vk] = down ? 0x80 : 0; if (vk && w64_input_tap) w64_input_tap(1, vk == 1 ? 0 : vk == 2 ? 1 : 2, down); uint64_t k = (g_key[1] ? 1 : 0) | (g_key[2] ? 2 : 0) | (g_key[0x10] ? 4 : 0) | (g_key[0x11] ? 8 : 0) | (g_key[4] ? 16 : 0); post(w, m, k | extra, ((int64_t)(int)g_my & 0xffff) << 16 | ((int)g_mx & 0xffff)); if (rbtn) rawpush(0, 0, 0, rbtn, (uint32_t)(extra >> 16), 0, 0, 0); }
+static void poschanged(w64win *w) { uint8_t b[40] = {0}; memcpy(b, &w, 8); int32_t v[5] = {w->rx, w->ry, w->rw, w->rh, 3}; memcpy(b + 16, v, 20); wsend(w, 0x47, 0, (int64_t)b); }
+static w64win *of(NSWindow *n) { for (int i = 0; i < g_nw; i++) if (g_w[i] && g_w[i]->win == n) return g_w[i]; return 0; }
+static int g_app; static unichar g_chars; static uint16_t g_typed[128];
+/* W64_CLICK="secs:x,y secs:x,y": clicks in the window's client area, for test runs */
+static void autoclick(void) { static const char *c; static int init; static double t0; if (!init) { init = 1; c = getenv("W64_CLICK"); t0 = CFAbsoluteTimeGetCurrent(); } if (!c || !*c) return;
+    int s, x, y, n = 0; if (sscanf(c, "%d:%d,%d %n", &s, &x, &y, &n) != 3) { c = 0; return; } double t = CFAbsoluteTimeGetCurrent() - t0; w64win *w = g_focus; if (t < s || !w || !w->win) return; static int st; static double tn; if (t < tn) return;
+    NSRect f = w->win.contentView.bounds; NSPoint p = {x, f.size.height - y}, g = [w->win convertPointToScreen:p]; CGPoint q = {g.x, w64_screen().height - g.y}; NSEventType ty[4] = {NSEventTypeMouseMoved, NSEventTypeMouseMoved, NSEventTypeLeftMouseDown, NSEventTypeLeftMouseUp};
+    if (!st) CGWarpMouseCursorPosition(q); [NSApp postEvent:[NSEvent mouseEventWithType:ty[st] location:p modifierFlags:0 timestamp:0 windowNumber:w->win.windowNumber context:nil eventNumber:0 clickCount:1 pressure:1] atStart:NO];
+    tn = t + .3; if (++st == 4) { st = 0; c += n; } }
+/* The mouse is the game's only while it is the active app and the player has not reached for Command, as with a Mac
+   game: switching away (Cmd-Tab, a click on another app) or holding Command gives the pointer back, and a click in the
+   game's window takes it again. Games re-centre the pointer every frame, which otherwise froze it for the whole Mac. */
+static int g_clip, g_letgo, g_cursor_hidden; static volatile int g_owned = 1;
+static void mouse_apply(void) {   /* main thread */
+    int own = NSApp.isActive && !g_letgo; if (own != g_owned && getenv("W64_TRACE")) fprintf(stderr, "w64: mouse %s\n", own ? "taken by the game" : "given back"); g_owned = own;
+    CGAssociateMouseAndMouseCursorPosition(!(own && g_clip));
+    int hide = own && g_hide; if (hide != g_cursor_hidden) { if (hide) [NSCursor hide]; else [NSCursor unhide]; g_cursor_hidden = hide; }
+}
+static void mouse_watch(void) {   /* main thread, once */
+    static int once; if (once) return; once = 1; NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+    [nc addObserverForName:NSApplicationDidResignActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; mouse_apply(); }];
+    [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; g_letgo = 0; mouse_apply(); }];
+}
+/* a click in a window that is not the program's (the menu bar's tray icons, a Cocoa menu) is that window's own: it was
+   also sent to the focused program window as a mouse message, so a right-click on a tray icon reached the editor */
+#define W64_MOUSE_EVENTS (NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskRightMouseDown | NSEventMaskRightMouseUp | \
+    NSEventMaskOtherMouseDown | NSEventMaskOtherMouseUp | NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | \
+    NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged | NSEventMaskScrollWheel)
+static void klay_refresh(void);   /* the keyboard layout, read here on the main thread (end of this file) */
+static void events_until(double secs) {   /* Cocoa's events until one comes or secs pass; 0: only those waiting */
+    if (!g_main_tid) { g_main_tid = self(); klay_refresh(); } __atomic_store_n(&g_wakeq, 0, __ATOMIC_RELEASE);
+    @autoreleasepool { autoclick(); mouse_watch(); NSEvent *e; NSDate *until = secs > 0 ? [NSDate dateWithTimeIntervalSinceNow:secs] : nil;
+    while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES])) { until = nil; w64win *w = of(e.window); if (!w && !(e.window && (NSEventMaskFromType(e.type) & W64_MOUSE_EVENTS))) w = g_focus; int fwd = 1;
+        if (w) { NSPoint p = e.window == w->win ? e.locationInWindow : [w->win convertPointFromScreen:[NSEvent mouseLocation]]; double H = w->win.contentView.bounds.size.height;
+            switch (e.type) {
+            case NSEventTypeKeyDown: { int cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0, desk = w->kid || w->menu || w->owner; if (cmd && desk && e.keyCode != 12 && e.keyCode != 4) { g_key[0x11] = 0x80; keyev(w, e.keyCode, 1, e.isARepeat); keyev(w, e.keyCode, 0, 0); fwd = 0; } else if (!cmd) { keyev(w, e.keyCode, 1, e.isARepeat); g_chars = e.characters.length ? [e.characters characterAtIndex:0] : 0; if (desk && g_chars >= 32 && g_chars < 0xf700 && g_chars != 127 && !(e.modifierFlags & NSEventModifierFlagControl)) g_typed[e.keyCode & 127] = (uint16_t)g_chars; else g_typed[e.keyCode & 127] = 0; fwd = 0; } break; }
+            case NSEventTypeKeyUp: keyev(w, e.keyCode, 0, 0); fwd = 0; break;
+            case NSEventTypeFlagsChanged: if ((e.modifierFlags & NSEventModifierFlagCommand) && (g_clip || g_hide) && !g_letgo) { g_letgo = 1; mouse_apply(); }   /* Command gives the pointer back */
+                { uint32_t vk = km[e.keyCode & 127][0]; if ((vk == 0x5b || vk == 0x5c) && (w->kid || w->menu || w->owner)) { int dn = (e.modifierFlags & NSEventModifierFlagCommand) != 0; g_key[0x11] = g_key[0xa2] = dn ? 0x80 : 0; post(w, dn ? 0x100 : 0x101, 0x11, 1 | 0x1dll << 16 | (dn ? 0 : 3ll << 30)); } else if (vk) keyev(w, e.keyCode, !g_key[vk], 0); break; }
+            case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeOtherMouseDragged: g_mx = p.x; g_my = H - p.y; { static double fx, fy; fx += e.deltaX; fy += e.deltaY; int ix = (int)fx, iy = (int)fy; fx -= ix; fy -= iy; if (ix || iy) { rawpush(0, ix, iy, 0, 0, 0, 0, 0); if (w64_input_tap) w64_input_tap(2, ix, iy); } } mouse(w, 0x200, 0, 0, 0, 0); break;
+            case NSEventTypeLeftMouseDown: if (g_letgo) { g_letgo = 0; mouse_apply(); }   /* a click in the game takes it again */
+                if (getenv("PE2_INPUTLOG")) fprintf(stderr, "w64: left down in window %p (ours %d) at %.0f,%.0f\n", (void *)e.window, of(e.window) != 0, p.x, H - p.y);
+                g_mx = p.x; g_my = H - p.y; mouse(w, e.clickCount == 2 ? 0x203 : 0x201, 1, 1, 1, 0); break; case NSEventTypeLeftMouseUp: g_mx = p.x; g_my = H - p.y; mouse(w, 0x202, 1, 0, 2, 0); break;
+            case NSEventTypeRightMouseDown: g_mx = p.x; g_my = H - p.y; mouse(w, 0x204, 2, 1, 4, 0); break; case NSEventTypeRightMouseUp: mouse(w, 0x205, 2, 0, 8, 0); break; case NSEventTypeOtherMouseDown: mouse(w, 0x207, 4, 1, 0x10, 0); break; case NSEventTypeOtherMouseUp: mouse(w, 0x208, 4, 0, 0x20, 0); break;
+            case NSEventTypeScrollWheel: { int d = (int)(e.hasPreciseScrollingDeltas ? e.scrollingDeltaY * 12 : e.scrollingDeltaY * 120); g_mx = p.x; g_my = H - p.y; if (d) { mouse(w, 0x20a, 0, 0, 0x400, (uint64_t)(uint16_t)d << 16); if (w64_input_tap) w64_input_tap(3, d, 0); } break; }
+            default: break; } }
+        else if (getenv("PE2_INPUTLOG") && (e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeKeyDown)) fprintf(stderr, "w64: event %d with no window of ours\n", (int)e.type);
+        if (fwd) [NSApp sendEvent:e]; } } }
+static void events(int wait) { events_until(wait ? 0.5 : 0); }
+/* Core Animation sends the main thread's layer changes to the screen when the run loop goes to sleep; this loop polls for
+   events and may never sleep, so it flushes them itself. Without it a Metal layer added for a game never reached the
+   screen and every frame presented into it was dropped (presentedTime 0). */
+void w64_main_loop(void) { for (;;) @autoreleasepool { if (g_app) events(1); else CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.2, true); [CATransaction flush]; } }
+static void plug_wait_hook(void);   /* plugwin.h */
+/* A .NET program's Main runs on the Mac main thread (w64/managed.c), so nothing else runs Cocoa: its waits must. With
+   only the queue wait, no click or key from a person reached it, the menu-bar tray icon never answered, and anything
+   sent to the main queue (the test hook's tray click) waited forever. The wait is the same 10 ms, spent in Cocoa. */
+static void main_pump(int wait) { if (!g_main_tid) g_main_tid = self(); __atomic_store_n(&g_wakeq, 0, __ATOMIC_RELEASE); @autoreleasepool { if (NSApp) events_until(wait ? 0.01 : 0); else CFRunLoopRunInMode(kCFRunLoopDefaultMode, wait ? 0.01 : 0, true); [CATransaction flush]; } }
+static void pump(int wait) { drain(); if (pthread_main_np()) { main_pump(wait); if (wait) plug_wait_hook(); drain(); return; } if (wait) { pthread_mutex_lock(&g_m); qwait(10); pthread_mutex_unlock(&g_m); plug_wait_hook(); drain(); } }
+typedef struct { w64win *w; uint64_t id; uint32_t ms, tid; uint64_t due; void *f; } tmr; static tmr g_tm[256]; static uint64_t g_tid = 1000;
+static uint64_t nowms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
+static int due(msg64 *o, w64win *w) { uint32_t me = self(); uint64_t t = nowms(); for (int i = 0; i < 256; i++) if (g_tm[i].ms && g_tm[i].tid == me && (!w || g_tm[i].w == w) && t >= g_tm[i].due) { g_tm[i].due = t + g_tm[i].ms; memset(o, 0, sizeof *o); o->h = g_tm[i].w; o->m = 0x113; o->w = g_tm[i].id; o->l = (int64_t)g_tm[i].f; o->t = (uint32_t)t; return 1; } return 0; }
+static const char *nrw(const uint16_t *w, char *b, int n) { int i = 0; for (; w && w[i] && i < n - 1; i++) b[i] = (char)w[i]; b[i] = 0; return b; }
+#define CX1 ((int)w64_screen().width)
+#define CY1 ((int)w64_screen().height)
+static int mine(void) { uint32_t me = self(); int r = 0; pthread_mutex_lock(&g_m); for (uint32_t i = g_qr; i != g_qw; i++) if (!g_qt[i % 4096] || g_qt[i % 4096] == me) { r = 1; break; } if (quit_take(me, 0, 0)) r = 1; for (sreq *q = g_sr; q; q = q->next) if (q->w->tid == me) r = 1; uint64_t t = nowms(); for (int i = 0; i < 256; i++) if (g_tm[i].ms && g_tm[i].tid == me && t >= g_tm[i].due) r = 1; pthread_mutex_unlock(&g_m); return r; }
+U(TranslateMessage, int, msg64 *m) { if (m->m != 0x100 || (g_key[0x11] && !(g_key[0x12]))) { if (m->m == 0x100 && g_key[0x11] && m->w >= 'A' && m->w <= 'Z') post(m->h, 0x102, m->w - 64, m->l); return m->m == 0x100; } { uint16_t ty = g_typed[g_code[m->w & 255]]; if (ty) { post(m->h, 0x102, ty, m->l); return 1; } } uint32_t k = (uint32_t)m->w; int sh = g_key[0x10] != 0; uint32_t c = k >= 'A' && k <= 'Z' ? (sh ? k : k + 32) : k >= '0' && k <= '9' ? (sh ? ")!@#$%^&*("[k - '0'] : k) : k == 0x20 || k == 8 || k == 13 || k == 27 || k == 9 ? k : 0; if (!c) { static const char *t = "\xba;:\xbb=+\xbc,<\xbd-_\xbe.>\xbf/?\xc0`~\xdb[{\xdc\\|\xdd]}\xde'\""; for (int i = 0; t[i]; i += 3) if ((uint8_t)t[i] == k) c = t[i + 1 + sh]; } if (c) post(m->h, 0x102, c, m->l); return c != 0; }
+static void *w_user32_CopyImage_(void *b, int x, int y) { WINAPI64 void *(*f)(void *, uint32_t, int, int, uint32_t) = w64_native_fn("user32.dll", "CopyImage"); return f(b, 0, x, y, 0); }
+W64_LINK WINAPI64 void *w_user32_SetCursor(void *);
+/* WH_CBT hooks. MFC's CWnd::CreateEx attaches its C++ object to the new window from HCBT_CREATEWND; when the hook
+   never runs, AfxUnhookWindowCreate fails and MFC deletes the frame it just made while CreateEx still says yes
+   (WinMerge then called through the freed frame's vtable). The newest hook for the thread is called; CallNextHookEx
+   is the end of the chain. The 32-bit build keeps no hooks: its CREATESTRUCT is not this layout. */
+#ifndef DAISY_W32
+static struct { int id; void *f; uint32_t tid; uint64_t seq; } g_hk[64]; static uint64_t g_hkseq; static pthread_mutex_t g_hkm = PTHREAD_MUTEX_INITIALIZER;
+static int64_t cbt(int code, uint64_t wp, int64_t lp) {
+    uint32_t me = self(); WINAPI64 int64_t (*f)(int, uint64_t, int64_t) = 0; uint64_t best = 0;
+    pthread_mutex_lock(&g_hkm); for (int i = 0; i < 64; i++) if (g_hk[i].f && g_hk[i].id == 5 && (!g_hk[i].tid || g_hk[i].tid == me) && g_hk[i].seq > best) { best = g_hk[i].seq; f = g_hk[i].f; } pthread_mutex_unlock(&g_hkm);
+    return f ? GCALL(int64_t, f, 3, (uint64_t)(int64_t)code, wp, lp) : 0;
+}
+#else
+/* 32-bit: the same hook table; the call goes through the glue, which builds the 32-bit CREATESTRUCT */
+static struct { int id; void *f; uint32_t tid; uint64_t seq; } g_hk[64]; static uint64_t g_hkseq; static pthread_mutex_t g_hkm = PTHREAD_MUTEX_INITIALIZER;
+int64_t w32_cbtcall(void *fn, int code, void *h, uint64_t *cs);
+static int64_t cbt(int code, uint64_t wp, int64_t lp) {
+    uint32_t me = self(); void *f = 0; uint64_t best = 0;
+    pthread_mutex_lock(&g_hkm); for (int i = 0; i < 64; i++) if (g_hk[i].f && g_hk[i].id == 5 && (!g_hk[i].tid || g_hk[i].tid == me) && g_hk[i].seq > best) { best = g_hk[i].seq; f = g_hk[i].f; } pthread_mutex_unlock(&g_hkm);
+    return f ? w32_cbtcall(f, code, (void *)wp, *(uint64_t **)lp) : 0;
+}
+#endif
+#include "foreign.h"
+#include "win.h"
+void w64_bar(w64win *w) { showbar(w); }
+/* Windows activates a window when its program shows it; macOS may delay or refuse focus, and then no key event arrives */
+/* WM_QUIT belongs to the thread that asked for it: each thread has its own (one global slot let a worker's quit end
+   the main loop, or the main thread's quit be lost when a worker asked too) */
+static struct { uint32_t tid; int code; } g_quits[64];
+static int quit_take(uint32_t me, int rm, int *code) { for (int i = 0; i < 64; i++) if (g_quits[i].tid == me) { if (code) *code = g_quits[i].code; if (rm) g_quits[i].tid = 0; return 1; } return 0; }   /* under g_m: 1 when this thread has one */
+U(PostQuitMessage, void, int c) { uint32_t me = self(); pthread_mutex_lock(&g_m); int f = -1; for (int i = 0; i < 64; i++) { if (g_quits[i].tid == me) { f = i; break; } if (!g_quits[i].tid && f < 0) f = i; } if (f >= 0) { g_quits[f].tid = me; g_quits[f].code = c; } pthread_cond_broadcast(&g_qc); pthread_mutex_unlock(&g_m); wake_for(me); }
+U(GetAsyncKeyState, int16_t, int k) { pump(0); return g_key[k & 255] ? (int16_t)0x8000 : 0; }
+/* the toggle bit (1) of Caps Lock is the keyboard's own state; Num Lock reads on (a Mac keypad always types digits);
+   the others toggle with each press, as Windows keeps them */
+static uint8_t keyst(int k) { k &= 255; uint8_t v = g_key[k] & 0x80; if (k == 0x14) v |= ([NSEvent modifierFlags] & NSEventModifierFlagCapsLock) ? 1 : 0; else if (k == 0x90) v |= 1; else v |= g_tog[k] & 1; return v; }
+U(GetKeyState, int16_t, int k) { uint8_t v = keyst(k); return (int16_t)((v & 0x80 ? 0x8000 : 0) | (v & 1)); }
+U(GetKeyboardState, int, uint8_t *o) { for (int i = 0; i < 256; i++) o[i] = keyst(i); return 1; }
+U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } NSPoint m = [NSEvent mouseLocation]; p[0] = m.x; p[1] = w64_screen().height - m.y; return 1; }
+U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if (getenv("W64_TRACE") && n++ < 3) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (!g_owned) return 1; CGWarpMouseCursorPosition(CGPointMake(x, y)); return 1; }
+U(ShowCursor, int, int s) { static int c; c += s ? 1 : -1; int h = c < 0; if (h != g_hide) { g_hide = h; on_main(^{ mouse_apply(); }); } return c; }
+U(ClipCursor, int, const int32_t *r) { int k = r != 0; if (k != g_clip) { g_clip = k; on_main(^{ mouse_apply(); }); } return 1; }
+U(GetDesktopWindow, void *, void) { return &g_desk; }
+/* Windows' 96-dpi defaults. Frame, border, caption and edge sizes stay 0: a DAISY window has no Windows frame
+   (AdjustWindowRect adds nothing), so a program sizing its window from them gets the client size it asked for. Every
+   other size was 0 too, and Qt sized its tray icon from SM_CXSMICON: a 0x0 icon, so the tray icon was never added. */
+U(GetSystemMetrics, int, int i) {
+    NSSize s = w64_screen();
+    switch (i) {
+    case 0: case 16: case 78: return s.width;                         /* screen, full-screen client, virtual screen */
+    case 1: case 17: case 79: return s.height;
+    case 2: case 3: case 9: case 10: case 20: case 21: return 17;      /* scroll bar width/height, thumb */
+    case 11: case 12: case 13: case 14: return 32;                     /* icon, cursor */
+    case 15: return 20;                                                /* menu bar */
+    case 19: case 75: case 80: case 81: return 1;                      /* mouse, wheel, one monitor, same format */
+    case 28: case 34: return 136; case 29: case 35: return 39;         /* minimum window */
+    case 36: case 37: case 68: case 69: return 4;                      /* double-click and drag rectangles */
+    case 38: case 39: return 75;                                       /* icon spacing */
+    case 43: return 3;                                                 /* mouse buttons */
+    case 49: case 50: return 16;                                       /* small icon */
+    case 54: case 55: return 19; case 71: case 72: return 13;          /* menu bar button, menu check mark */
+    case 59: return (int)s.width + 12; case 60: return (int)s.height + 12;   /* maximum tracking size */
+    case 61: return s.width; case 62: return s.height;                 /* maximized */
+    case 83: case 84: return 1;                                        /* focus border */
+    default: return 0;
+    }
+}
+U(RegisterRawInputDevices, int, const uint8_t *d, uint32_t n, uint32_t sz) { for (uint32_t i = 0; i < n; i++, d += sz) { uint16_t u = *(uint16_t *)(d + 2); uint32_t rm = *(uint32_t *)(d + 4) & 1; int b = u == 2 ? 1 : u == 6 ? 2 : 0; if (rm) g_raw &= ~b; else g_raw |= b; } return 1; }
+U(GetRawInputData, uint32_t, uint64_t h, uint32_t cmd, uint8_t *o, uint32_t *n, uint32_t hs) { uint32_t i = (uint32_t)(h - 0x1000) & 255, k = g_rawq[i].kind, need = cmd == 0x10000005 ? 24 : k ? 40 : 48; if (!o) { *n = need; return 0; } if (*n < need) return ~0u; memset(o, 0, need); uint32_t hd[2] = {k ? 1 : 0, k ? 40 : 48}; memcpy(o, hd, 8); o[8] = 1; if (need == 24) return 24;
+    if (k) { uint16_t v[4] = {g_rawq[i].scan & 0xff, (g_rawq[i].up ? 1 : 0) | (g_rawq[i].scan >> 8 ? 2 : 0), 0, g_rawq[i].vk}; memcpy(o + 24, v, 8); uint32_t m = g_rawq[i].up ? 0x101 : 0x100; memcpy(o + 32, &m, 4); } else { uint16_t f[2] = {g_rawq[i].btn, g_rawq[i].wheel}; memcpy(o + 28, f, 4); memcpy(o + 36, &g_rawq[i].dx, 4); memcpy(o + 40, &g_rawq[i].dy, 4); } return need; }
+/* ---- second group: displays, properties, cursors, clipboard, timers */
+U(EnumDisplayMonitors, int, void *dc, void *clip, WINAPI64 int (*f)(void *, void *, int32_t *, int64_t), int64_t l) { int32_t r[4] = {0, 0, CX1, CY1}; return GCALL(int, f, 4, (void *)0x77, (void *)0, W32_LOW(r, 16), l); }
+static void minfo(uint8_t *o, int wide) { int32_t r[4] = {0, 0, CX1, CY1}; memcpy(o + 4, r, 16); memcpy(o + 20, r, 16); uint32_t one = 1; memcpy(o + 36, &one, 4); uint32_t n; memcpy(&n, o, 4); if (wide && n >= 104) { const char *s = "\\\\.\\DISPLAY1"; uint16_t *d = (uint16_t *)(o + 40); while ((*d++ = *s++)) ; } else if (!wide && n >= 72) strcpy((char *)o + 40, "\\\\.\\DISPLAY1"); }
+U(GetMonitorInfoW, int, void *m, uint8_t *o) { minfo(o, 1); return 1; }
+U(GetMonitorInfoA, int, void *m, uint8_t *o) { minfo(o, 0); return 1; }
+U(MonitorFromWindow, void *, void *w, uint32_t f) { return (void *)0x77; }
+U(MonitorFromPoint, void *, uint64_t p, uint32_t f) { return (void *)0x77; }
+U(MonitorFromRect, void *, void *r, uint32_t f) { return (void *)0x77; }
+U(EnumDisplayDevicesW, int, const void *d, uint32_t i, uint8_t *o, uint32_t f) { if (i) return 0; memset(o + 4, 0, 836); const char *s = "\\\\.\\DISPLAY1"; for (int k = 0; s[k]; k++) ((uint16_t *)(o + 4))[k] = s[k]; s = "Mac display"; for (int k = 0; s[k]; k++) ((uint16_t *)(o + 68))[k] = s[k]; uint32_t st = 5; memcpy(o + 324, &st, 4); return 1; }
+static int devmode(uint32_t i, uint8_t *o) { static const int m[][2] = {{0, 0}, {640, 480}, {800, 600}, {1024, 768}, {1280, 720}, {1280, 1024}, {1600, 900}, {1920, 1080}}; int w = CX1, h = CY1; if (i < 0xfffffffe && i) { if (i > 7) return 0; w = m[i][0]; h = m[i][1]; } memset(o, 0, 220); uint16_t z = 220; memcpy(o + 68, &z, 2); uint32_t fl = 0x5c0000; memcpy(o + 72, &fl, 4); uint32_t v[5] = {32, (uint32_t)w, (uint32_t)h, 0, 60}; memcpy(o + 168, v, 20); return 1; }
+U(EnumDisplaySettingsW, int, const void *d, uint32_t i, uint8_t *o) { return devmode(i, o); }
+U(EnumDisplaySettingsExW, int, const void *d, uint32_t i, uint8_t *o, uint32_t f) { return devmode(i, o); }
+U(ChangeDisplaySettingsExW, int, const void *d, void *m, void *w, uint32_t f, void *l) { return 0; }
+#if DAISY_W32   /* 32-bit programs with a window: the A forms (64-bit programs get them from gap.c). A mode change always
+                  "succeeds": the game runs in a window or fills the screen as it is */
+U(ChangeDisplaySettingsA, int, void *m, uint32_t f) { return 0; }
+U(ChangeDisplaySettingsExA, int, const char *d, void *m, void *w, uint32_t f, void *l) { return 0; }
+U(EnumDisplaySettingsA, int, const char *d, uint32_t i, uint8_t *m) {
+    uint8_t w[220] = {0}; *(uint16_t *)(w + 68) = 220; if (!devmode(i, w)) return 0;
+    for (int k = 0; k < 32; k++) m[k] = (uint8_t)((uint16_t *)w)[k]; memcpy(m + 32, w + 64, 38);
+    for (int k = 0; k < 32; k++) m[70 + k] = (uint8_t)((uint16_t *)(w + 102))[k]; memcpy(m + 102, w + 166, 54); *(uint16_t *)(m + 36) = 156; return 1; }
+#endif
+/* window properties: an atom (a value below 0x10000, as VCL programs use) is named "#<atom>"; the table grows as
+   needed (a program with many windows set more than the 64 it used to hold) */
+typedef struct { void *w; char n[48]; void *v; } wprop; static wprop *g_prop; static int g_nprop, g_cprop; static pthread_mutex_t g_pm = PTHREAD_MUTEX_INITIALIZER;
+static void propname(const uint16_t *n, char *b) { if ((uintptr_t)n < 0x10000) snprintf(b, 48, "#%u", (unsigned)(uintptr_t)n); else nrw(n, b, 48); }
+static int propfind(void *w, const char *b) { for (int i = 0; i < g_nprop; i++) if (g_prop[i].w == w && !strcmp(g_prop[i].n, b)) return i; return -1; }
+U(SetPropW, int, void *w, const uint16_t *n, void *v) { char b[48]; propname(n, b); pthread_mutex_lock(&g_pm); int i = propfind(w, b);
+    if (i < 0) { for (i = 0; i < g_nprop && g_prop[i].w; i++) {} if (i == g_nprop) { if (g_nprop == g_cprop) { int c = g_cprop ? 2 * g_cprop : 256; wprop *q = realloc(g_prop, c * sizeof *q); if (!q) { pthread_mutex_unlock(&g_pm); return 0; } g_prop = q; g_cprop = c; } g_nprop++; } g_prop[i].w = w; strcpy(g_prop[i].n, b); }
+    g_prop[i].v = v; pthread_mutex_unlock(&g_pm); return 1; }
+U(GetPropW, void *, void *w, const uint16_t *n) { char b[48]; propname(n, b); pthread_mutex_lock(&g_pm); int i = propfind(w, b); void *v = i < 0 ? 0 : g_prop[i].v; pthread_mutex_unlock(&g_pm); return v; }
+U(RemovePropW, void *, void *w, const uint16_t *n) { char b[48]; propname(n, b); pthread_mutex_lock(&g_pm); int i = propfind(w, b); void *v = 0; if (i >= 0) { g_prop[i].w = 0; v = g_prop[i].v; } pthread_mutex_unlock(&g_pm); return v; }
+static int vk_chars(uint32_t vk, uint32_t sc, const uint8_t *ks, uint16_t *o, int n, uint32_t f);   /* below: the keyboard layout */
+/* MAPVK_VK_TO_CHAR (2): the key's unshifted character from the layout, upper-case letters as Windows gives them,
+   a dead key with its high bit set */
+U(MapVirtualKeyW, uint32_t, uint32_t c, uint32_t t) { if (t == 2) { uint8_t ks[256] = {0}; uint16_t ch[4]; int r = vk_chars(c, 0, ks, ch, 4, 4); if (r == 0) return 0; uint32_t v = ch[0]; if (v >= 'a' && v <= 'z') v -= 32; return r < 0 ? v | 0x80000000u : v; }
+    for (int i = 0; i < 128; i++) { if (t == 0 && km[i][0] == c) return km[i][1] & 0xff; if ((t == 1 || t == 3) && (km[i][1] & 0xff) == c && !(km[i][1] >> 8)) return km[i][0]; } return 0; }
+U(GetKeyboardLayout, void *, uint32_t t) { return (void *)0x4090409; }
+U(ToUnicode, int, uint32_t k, uint32_t s, void *st, uint16_t *o, int n, uint32_t f) { return vk_chars(k, s, st, o, n, f); }
+static void lfont(uint8_t *l) { memset(l, 0, 92); int32_t v[5] = {-12, 0, 0, 0, 400}; memcpy(l, v, 20); l[27] = 0x22; static const char a[] = "Arial"; for (int i = 0; i < 5; i++) l[28 + 2 * i] = a[i]; }
+U(SystemParametersInfoW, int, uint32_t a, uint32_t b, uint8_t *p, uint32_t f) { if (!p) return 0; int32_t w = w64_screen().width, h = w64_screen().height; switch (a) { case 0x30: { int32_t r[4] = {0, 25, w, h}; memcpy(p, r, 16); return 1; } case 0x1f: lfont(p); return 1; case 0x29: { int32_t v[6] = {504, 1, 17, 17, 36, 22}; uint32_t n; memcpy(&n, p, 4); if (n < 500) return 0; memset(p + 4, 0, n - 4); memcpy(p + 4, v + 1, 20); int32_t sm[2] = {22, 22}; memcpy(p + 116, sm, 8); memcpy(p + 216, sm, 8); lfont(p + 24); lfont(p + 124); lfont(p + 224); lfont(p + 316); lfont(p + 408); return 1; } case 0x68: { uint32_t v = 3; memcpy(p, &v, 4); return 1; }
+    /* HIGHCONTRAST {cbSize, dwFlags, scheme}: off; ANIMATIONINFO {cbSize, iMinAnimate}: on */
+    case 0x42: { uint32_t fl = 0; memcpy(p + 4, &fl, 4); return 1; } case 0x46: { int32_t on = 1; memcpy(p + 4, &on, 4); return 1; } }
+    /* Every other SPI_GET* WPF and WinForms read (SystemParameters: keyboard cues, menu/tooltip animation, hover sizes,
+       focus border, caret width, ...): Windows' defaults. A failure here became a Win32Exception in a type initializer
+       (KeyboardNavigation, Greenshot). Unknown codes succeed and leave the caller's value as it set it. */
+    static const struct { uint32_t c; int32_t v; } d[] = {
+        {0x05, 1}, {0x0a, 31}, {0x0d, 75}, {0x0e, 75}, {0x16, 1}, {0x1b, 0}, {0x24, 1}, {0x26, 1}, {0x38, 0}, {0x44, 0},
+        {0x48, 0}, {0x4a, 1}, {0x62, 4}, {0x64, 4}, {0x66, 400}, {0x6a, 400}, {0x6c, 3}, {0x6e, 1}, {0x70, 10},
+        {0x1000, 0}, {0x1002, 1}, {0x1004, 1}, {0x1006, 1}, {0x1008, 1}, {0x100a, 0}, {0x100c, 0}, {0x100e, 1},
+        {0x1012, 1}, {0x1014, 1}, {0x1016, 1}, {0x1018, 1}, {0x101a, 1}, {0x101c, 0}, {0x101e, 0}, {0x1020, 1},
+        {0x1022, 1}, {0x1024, 1}, {0x1026, 1}, {0x103e, 1}, {0x1042, 1},
+        {0x2000, 200000}, {0x2002, 0}, {0x2004, 3}, {0x2006, 1}, {0x2008, 1200}, {0x200c, 2}, {0x200e, 1200},
+        {0x2010, 0}, {0x2012, 1}, {0x2014, 1}};
+    for (unsigned i = 0; i < sizeof d / sizeof *d; i++) if (d[i].c == a) { memcpy(p, &d[i].v, 4); return 1; }
+    return 1; }
+static uint32_t regmsg(const char *n) { static char *t[512]; static int k; pthread_mutex_lock(&g_m); int i = 0; for (; i < k; i++) if (!strcmp(t[i], n)) break; if (i == k && k < 512) t[k++] = strdup(n); pthread_mutex_unlock(&g_m); return 0xc100 + i; }
+U(RegisterWindowMessageA, uint32_t, const char *n) { return regmsg(n); }
+U(RegisterWindowMessageW, uint32_t, const uint16_t *n) { char b[256]; return regmsg(nrw(n, b, 256)); }
+U(GetCaretBlinkTime, uint32_t, void) { return 530; }
+U(GetKeyboardLayoutList, int, int n, void **o) { if (n > 0) o[0] = (void *)0x04090409; return 1; }
+#define NON(n) U(n, uint64_t, void) { return 0; }
+#define YES1(n) U(n, uint64_t, void) { return 1; }
+ NON(SetClipboardViewer) NON(ChangeClipboardChain)                NON(IsHungAppWindow) NON(IsTouchWindow) NON(RegisterTouchWindow) NON(UnregisterTouchWindow) NON(GetTouchInputInfo) NON(CloseTouchInputHandle) NON(RegisterPowerSettingNotification) NON(UnregisterPowerSettingNotification)  NON(GetCursorInfo)   NON(FindWindowA)   NON(ToAscii) 
+     YES1(ChangeWindowMessageFilterEx) YES1(CreateCursor)
+void *w64_native_fn(const char *, const char *);
+U(SystemParametersInfoA, int, uint32_t a, uint32_t b, void *p, uint32_t f) { WINAPI64 int (*g)(uint32_t, uint32_t, void *, uint32_t) = (void *)w64_native_fn("USER32.dll", "SystemParametersInfoW"); return g && a != 0x29 && a != 0x73 && a != 0x1f ? g(a, b, p, f) : 0; }
+U(RegisterDeviceNotificationW, void *, void *w, void *f, uint32_t n) { return (void *)1; }
+U(UnregisterDeviceNotification, int, void *h) { return 1; }
+U(GetWindowThreadProcessId, uint32_t, w64win *w, uint32_t *p) { fwin *f = FWL(w); if (f) { if (p) *p = (uint32_t)f->pid; return fw_tid(f); } if (p) *p = getpid(); return w ? w->tid : 0; }
+U(AttachThreadInput, int, uint32_t a, uint32_t b, int c) { return 1; }
+U(GetMessageTime, int, void) { return (int)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000); }
+U(GetMessageExtraInfo, int64_t, void) { return 0; }
+U(GetDoubleClickTime, uint32_t, void) { return 500; }
+U(GetClipboardSequenceNumber, uint32_t, void) { return (uint32_t)[NSPasteboard generalPasteboard].changeCount; }
+U(SetTimer, uint64_t, w64win *w, uint64_t i, uint32_t ms, void *f) { pthread_mutex_lock(&g_m); int k = -1; for (int j = 0; j < 256; j++) { if (g_tm[j].ms && w && g_tm[j].w == w && g_tm[j].id == i) { k = j; break; } if (!g_tm[j].ms && k < 0) k = j; } if (k < 0) { pthread_mutex_unlock(&g_m); return 0; } if (!w) i = ++g_tid; if (ms < 10) ms = 10; g_tm[k].w = w; g_tm[k].id = i; g_tm[k].tid = w ? w->tid : self(); g_tm[k].f = f; g_tm[k].due = nowms() + ms; g_tm[k].ms = ms; pthread_mutex_unlock(&g_m); return i ? i : 1; }
+/* Qt's window timers (Qt 6 imports it directly): answering 0 left every QTimer unarmed, so Audacity's start-up
+   waited in an idle event loop. The tolerance only lets Windows batch wakeups; a plain timer keeps the period. */
+U(SetCoalescableTimer, uint64_t, w64win *w, uint64_t i, uint32_t ms, void *f, uint32_t tol) { return w_user32_SetTimer(w, i, ms, f); }
+U(KillTimer, int, w64win *w, uint64_t i) { pthread_mutex_lock(&g_m); int n = 0; for (int j = 0; j < 256; j++) if (g_tm[j].ms && g_tm[j].w == w && g_tm[j].id == i) { g_tm[j].ms = 0; n = 1; } pthread_mutex_unlock(&g_m); return n; }
+U(GetClipCursor, int, int32_t *r) { r[0] = r[1] = 0; r[2] = CX1; r[3] = CY1; return 1; }
+U(PtInRect, int, const int32_t *r, uint64_t p) { int x = (int)p, y = (int)(p >> 32); return x >= r[0] && x < r[2] && y >= r[1] && y < r[3]; }
+U(IntersectRect, int, int32_t *o, const int32_t *a, const int32_t *b) { o[0] = a[0] > b[0] ? a[0] : b[0]; o[1] = a[1] > b[1] ? a[1] : b[1]; o[2] = a[2] < b[2] ? a[2] : b[2]; o[3] = a[3] < b[3] ? a[3] : b[3]; return o[0] < o[2] && o[1] < o[3]; }
+U(SetWindowsHookExW, void *, int i, void *f, void *m, uint32_t t) {
+    (void)m; if (i != 5 || !f) return (void *)1;   /* only WH_CBT is kept; others are accepted and never called */
+    pthread_mutex_lock(&g_hkm); void *h = (void *)1; for (int k = 0; k < 64; k++) if (!g_hk[k].f) { g_hk[k].id = i; g_hk[k].f = f; g_hk[k].tid = t; g_hk[k].seq = ++g_hkseq; h = (void *)(uintptr_t)(0x4b00 + k); break; } pthread_mutex_unlock(&g_hkm);
+    return h;
+}
+U(UnhookWindowsHookEx, int, void *h) { uintptr_t k = (uintptr_t)h - 0x4b00; if (k < 64) { pthread_mutex_lock(&g_hkm); g_hk[k].f = 0; pthread_mutex_unlock(&g_hkm); } return 1; }
+U(CallNextHookEx, int64_t, void *h, int c, uint64_t w, int64_t l) { return 0; }
+U(GetRawInputDeviceList, uint32_t, void *l, uint32_t *n, uint32_t s) { *n = 0; return 0; }
+U(DestroyCursor, int, void *i) { return 1; }
+U(SetLayeredWindowAttributes, int, w64win *w, uint32_t c, uint8_t a, uint32_t f) { if (f & 2) on_main(^{ w->win.alphaValue = a / 255.0; }); return 1; }
+/* A layered window's whole picture handed over at once (Qt: translucent windows and tool tips; Qt refuses to start
+   when user32 lacks it). The position and size are applied, the source picture is copied into the window, and the
+   blend's constant alpha becomes the window's. */
+U(UpdateLayeredWindow, int, w64win *w, void *dst, const int32_t *pt, const int32_t *sz, void *srcdc, const int32_t *spt, uint32_t key, const uint8_t *blend, uint32_t f) {
+    if (!w) return 0;
+    if (pt || sz) w_user32_SetWindowPos(w, 0, pt ? pt[0] : 0, pt ? pt[1] : 0, sz ? sz[0] : 0, sz ? sz[1] : 0, 0x14 | (pt ? 0 : 2) | (sz ? 0 : 1));
+    if (srcdc && sz) {
+        void *dc = w_user32_GetDC(w);
+        WINAPI64 int (*blt)(void *, int, int, int, int, void *, int, int, uint32_t) = (WINAPI64 int (*)(void *, int, int, int, int, void *, int, int, uint32_t))w64_native_fn("gdi32.dll", "BitBlt");
+        if (dc && blt) blt(dc, 0, 0, sz[0], sz[1], srcdc, spt ? spt[0] : 0, spt ? spt[1] : 0, 0xcc0020);
+        if (dc) w_user32_ReleaseDC(w, dc);
+    }
+    if (blend && (f & 2) == 0) { uint8_t al = blend[2]; on_main(^{ w->win.alphaValue = al / 255.0; }); }
+    return 1;
+}
+/* UPDATELAYEREDWINDOWINFO: cbSize, hdcDst, pptDst, psize, hdcSrc, pptSrc, crKey, pblend, dwFlags, prcDirty (Qt splash screens) */
+U(UpdateLayeredWindowIndirect, int, w64win *w, const uint8_t *i) {
+    if (!i) return 0;
+#define F(o, T) (*(T const *)(i + (o)))
+    return w_user32_UpdateLayeredWindow(w, F(8, void *), F(16, const int32_t *), F(24, const int32_t *), F(32, void *), F(40, const int32_t *), F(48, uint32_t), F(56, const uint8_t *), F(64, uint32_t) & ~4u);
+#undef F
+}
+U(SetWindowRgn, int, void *w, void *r, int d) { return 1; }
+U(FlashWindowEx, int, void *i) { return 0; }
+/* On the Mac main thread the wait runs Cocoa (main_pump), as GetMessage does: a .NET program's STA waits and COM's
+   CoWaitForMultipleHandles come here, and a click or key never reached the program while it waited (the same gap
+   GetMessage had). Messages sent from other threads are run while waiting, as Windows does. */
+static uint32_t msgwait(uint32_t n, void **h, int all, uint32_t ms) { void *w64_native_fn(const char *, const char *); WINAPI64 uint32_t (*wf)(uint32_t, void **, int, uint32_t) = w64_native_fn("KERNEL32.dll", "WaitForMultipleObjects"); uint64_t t = ms == ~0u ? ~0ull : nowms() + ms; int main_ = pthread_main_np() == 1;
+    for (;;) { drain(); if (mine()) return n; if (main_) { if (n) { uint32_t r = wf(n, h, all, 0); if (r != 258) return r; } main_pump(1); drain(); if (mine()) return n; if (n) { uint32_t r = wf(n, h, all, 0); if (r != 258) return r; } }
+        else if (n) { uint32_t r = wf(n, h, all, 5); if (r != 258) return r; } else { pthread_mutex_lock(&g_m); qwait(5); pthread_mutex_unlock(&g_m); }
+        plug_wait_hook(); if (nowms() >= t) return mine() ? n : 258; } }
+U(MsgWaitForMultipleObjects, uint32_t, uint32_t n, void **h, int a, uint32_t ms, uint32_t m) { return msgwait(n, h, a, ms); }
+U(MsgWaitForMultipleObjectsEx, uint32_t, uint32_t n, void **h, uint32_t ms, uint32_t m, uint32_t f) { return msgwait(n, h, f & 1, ms); }
+U(GetQueueStatus, uint32_t, uint32_t f) { return mine() ? f << 16 | f : 0; }
+/* a thread id that is not a running thread: ERROR_INVALID_THREAD_ID, as on Windows (the message went into the queue
+   for nobody). A thread DAISY did not start itself (a runtime's own threads) is taken as running. */
+static int ptm(uint32_t t, uint32_t m, uint64_t a, int64_t b) { if (!t || w64_tid_state(t) == 0) { u32err(1444); return 0; } postt(t, 0, m, a, b); return 1; }
+U(PostThreadMessageW, int, uint32_t t, uint32_t m, uint64_t a, int64_t b) { return ptm(t, m, a, b); }
+U(PostThreadMessageA, int, uint32_t t, uint32_t m, uint64_t a, int64_t b) { return ptm(t, m, a, b); }
+U(IsWindowUnicode, int, void *w) { w64win *x = W(w); return x ? !x->ansi : 0; }
+U(SetCursorA, int, void *c) { return 0; }
+
+U(GetWindowPlacement, int, w64win *w, uint8_t *o) { memset(o + 4, 0, 40); o[8] = 1; int32_t q[4]; w_user32_GetWindowRect(w, q); memcpy(o + 28, q, 16); return 1; }
+U(SetWindowPlacement, int, w64win *w, const uint8_t *p) { int32_t sc, q[4]; memcpy(&sc, p + 8, 4); memcpy(q, p + 28, 16); if (q[2] > q[0] && q[3] > q[1]) w_user32_SetWindowPos(w, 0, q[0], q[1], q[2] - q[0], q[3] - q[1], 4); w_user32_ShowWindow(w, sc); return 1; }
+U(SetRect, int, int32_t *r, int a, int b, int c, int d) { r[0] = a; r[1] = b; r[2] = c; r[3] = d; return 1; }
+U(SetRectEmpty, int, int32_t *r) { memset(r, 0, 16); return 1; }
+U(IsRectEmpty, int, const int32_t *r) { return r[2] <= r[0] || r[3] <= r[1]; }
+U(SetProcessDPIAware, int, void) { return 1; }
+U(GetDpiForWindow, uint32_t, void *w) { return 96; }
+U(GetDpiForSystem, uint32_t, void) { return 96; }
+U(MapVirtualKeyA, uint32_t, uint32_t c, uint32_t t) { return w_user32_MapVirtualKeyW(c, t); }
+U(MessageBeep, int, uint32_t t) { return 1; }
+#include "mdi.h"
+
+/* ---- the screen as a picture. A BitBlt from the screen DC (GetDC(NULL), the desktop window) copies what is on the
+   display, in Windows screen coordinates (points, top-left origin): Qt's QScreen::grabWindow, so Flameshot and every
+   screenshot or colour-picker tool, read it this way and got nothing. ScreenCaptureKit is found at run time (macOS 14
+   has the one-shot capture; 13 falls back to CGDisplayCreateImage), so nothing more is linked. macOS asks the user
+   for Screen Recording permission the first time; without it the picture holds only the desktop background. */
+#include <dlfcn.h>
+@protocol W64SCContent - (NSArray *)displays; @end
+@protocol W64SCDisplay - (uint32_t)displayID; @end
+@protocol W64SCFilter - (id)initWithDisplay:(id)d excludingWindows:(NSArray *)w; @end
+@protocol W64SCConfig - (void)setWidth:(size_t)w; - (void)setHeight:(size_t)h; - (void)setShowsCursor:(BOOL)b; @end
+@protocol W64SCShots + (void)captureImageWithFilter:(id)f configuration:(id)c completionHandler:(void (^)(CGImageRef, NSError *))h; @end
+@protocol W64SCList + (void)getShareableContentWithCompletionHandler:(void (^)(id, NSError *))h; @end
+static CGImageRef screen_image(int W, int H) {
+    __block CGImageRef img = 0;
+    Class mgr = NSClassFromString(@"SCScreenshotManager");
+    if (!mgr) { dlopen("/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit", RTLD_LAZY); mgr = NSClassFromString(@"SCScreenshotManager"); }
+    Class list = NSClassFromString(@"SCShareableContent");
+    if (mgr && list) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0); __block id disp = nil; uint32_t main = CGMainDisplayID();
+        [(Class<W64SCList>)list getShareableContentWithCompletionHandler:^(id c, NSError *e) {
+            for (id d in [(id<W64SCContent>)c displays]) if (!disp || [(id<W64SCDisplay>)d displayID] == main) disp = d;
+            [disp retain]; dispatch_semaphore_signal(sem); }];
+        if (!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) && disp) {
+            id f = [(id<W64SCFilter>)[NSClassFromString(@"SCContentFilter") alloc] initWithDisplay:disp excludingWindows:@[]];
+            id cf = [NSClassFromString(@"SCStreamConfiguration") new];
+            [(id<W64SCConfig>)cf setWidth:(size_t)W]; [(id<W64SCConfig>)cf setHeight:(size_t)H]; [(id<W64SCConfig>)cf setShowsCursor:NO];
+            [(Class<W64SCShots>)mgr captureImageWithFilter:f configuration:cf completionHandler:^(CGImageRef i, NSError *e) { if (i) img = CGImageRetain(i); dispatch_semaphore_signal(sem); }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+            [f release]; [cf release];
+        }
+        [disp release]; dispatch_release(sem);
+    }
+    if (!img) { CGImageRef (*cdi)(uint32_t) = (CGImageRef (*)(uint32_t))dlsym(RTLD_DEFAULT, "CGDisplayCreateImage"); if (cdi) img = cdi(CGMainDisplayID()); }
+    return img;
+}
+/* one picture serves the BitBlts of one grab (a program copies the screen in pieces); 150 ms later it is taken again */
+int w64_screen_pixels(uint32_t **px, int *W, int *H) {
+    static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; static uint32_t *buf; static int bw, bh; static uint64_t at;
+    NSSize sz = w64_screen(); int w = (int)sz.width, h = (int)sz.height; if (w <= 0 || h <= 0) return 0;
+    pthread_mutex_lock(&mu);
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!buf || bw != w || bh != h || now - at > 150000000ull) {
+        CGImageRef img = screen_image(w, h);
+        if (!img) { pthread_mutex_unlock(&mu); return 0; }
+        if (bw != w || bh != h) { free(buf); buf = calloc((size_t)w * h, 4); bw = w; bh = h; }
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef cx = CGBitmapContextCreate(buf, w, h, 8, (size_t)w * 4, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+        if (cx) { CGContextDrawImage(cx, CGRectMake(0, 0, w, h), img); CGContextRelease(cx); }
+        CGColorSpaceRelease(cs); CGImageRelease(img);
+        for (size_t i = 0; i < (size_t)w * h; i++) buf[i] |= 0xff000000u;
+        at = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    }
+    *px = buf; *W = bw; *H = bh; pthread_mutex_unlock(&mu); return 1;
+}
+
+/* ---- PrintWindow: a window's own picture into a device context, whatever covers it on screen. Greenshot's window
+   capture (GDI mode, the default on Windows 10 and 11) and every "capture this window" tool draw through it. Another
+   Mac program's window (foreign.h) is taken from the window server by its number: ScreenCaptureKit's one-shot
+   capture of that one window on macOS 14 and later, CGWindowListCreateImage before (found at run time, it is gone from
+   newer SDKs). Both need Screen Recording permission, the same as a full-screen capture. This program's own window
+   is copied from the picture it keeps. */
+@protocol W64SCContentW - (NSArray *)windows; @end
+@protocol W64SCWindow - (uint32_t)windowID; @end
+@protocol W64SCFilterW - (id)initWithDesktopIndependentWindow:(id)w; @end
+static CGImageRef window_image(uint32_t wid, int W, int H) {
+    __block CGImageRef img = 0;
+    Class mgr = NSClassFromString(@"SCScreenshotManager");
+    if (!mgr) { dlopen("/System/Library/Frameworks/ScreenCaptureKit.framework/ScreenCaptureKit", RTLD_LAZY); mgr = NSClassFromString(@"SCScreenshotManager"); }
+    Class list = NSClassFromString(@"SCShareableContent");
+    if (mgr && list) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0); __block id win = nil;
+        [(Class<W64SCList>)list getShareableContentWithCompletionHandler:^(id c, NSError *e) {
+            for (id w in [(id<W64SCContentW>)c windows]) if ([(id<W64SCWindow>)w windowID] == wid) { win = [w retain]; break; }
+            dispatch_semaphore_signal(sem); }];
+        if (!dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC)) && win) {
+            CGFloat sc = NSScreen.mainScreen.backingScaleFactor; if (sc < 1) sc = 1;
+            id f = [(id<W64SCFilterW>)[NSClassFromString(@"SCContentFilter") alloc] initWithDesktopIndependentWindow:win];
+            id cf = [NSClassFromString(@"SCStreamConfiguration") new];
+            [(id<W64SCConfig>)cf setWidth:(size_t)(W * sc)]; [(id<W64SCConfig>)cf setHeight:(size_t)(H * sc)]; [(id<W64SCConfig>)cf setShowsCursor:NO];
+            [(Class<W64SCShots>)mgr captureImageWithFilter:f configuration:cf completionHandler:^(CGImageRef i, NSError *e) { if (i) img = CGImageRetain(i); dispatch_semaphore_signal(sem); }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC));
+            [f release]; [cf release];
+        }
+        [win release]; dispatch_release(sem);
+    }
+    if (!img) {   /* kCGWindowListOptionIncludingWindow, kCGWindowImageBoundsIgnoreFraming */
+        CGImageRef (*cwi)(CGRect, uint32_t, uint32_t, uint32_t) = (CGImageRef (*)(CGRect, uint32_t, uint32_t, uint32_t))dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+        if (cwi) img = cwi(CGRectNull, 8, wid, 1);
+    }
+    return img;
+}
+static int g_pw_warned;
+U(PrintWindow, int, void *h, void *dc, uint32_t flags) {
+    if (!dc) return 0;
+    fwin *f = FWL(h);
+    if (f) {
+        int W = f->w, H = f->h; CGImageRef img = window_image(f->id, W, H);
+        if (!img) { if (!g_pw_warned++) fprintf(stderr, "w64: PrintWindow: no picture of window %u (Screen Recording permission?)\n", f->id); return 0; }
+        int iw = (int)CGImageGetWidth(img), ih = (int)CGImageGetHeight(img); uint32_t *px = calloc((size_t)iw * ih, 4);
+        CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+        CGContextRef cx = px ? CGBitmapContextCreate(px, iw, ih, 8, (size_t)iw * 4, cs, kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little) : 0;
+        if (cx) { CGContextDrawImage(cx, CGRectMake(0, 0, iw, ih), img); CGContextRelease(cx); }
+        CGColorSpaceRelease(cs); CGImageRelease(img);
+        if (!cx) { free(px); return 0; }
+        w64_argb((gdc *)dc, 0, 0, W, H, px, iw, ih, 0); free(px); return 1;
+    }
+    w64win *w = W(h); if (!w) return 0;
+    w64win *t = w64_top(w); uint32_t *px; int SW, SH;
+    if (!w64_surface(t, &px, &SW, &SH) || SW <= 0 || SH <= 0) return 0;
+    uint32_t *cp = malloc((size_t)SW * SH * 4); if (!cp) return 0;
+    for (size_t i = 0; i < (size_t)SW * SH; i++) cp[i] = px[i] | 0xff000000u;   /* the window's picture is opaque */
+    w64_argb((gdc *)dc, 0, 0, t->rw, t->rh, cp, SW, SH, 0); free(cp); return 1;
+}
+
+w64win *w64_test_list;   /* ctl.h's list view sets it in every build; the test hook below reads it (64-bit only) */
+#ifndef DAISY_W32
+/* ---- notification-area ("tray") icons become menu-bar items. A tray-only program (Flameshot, sync and clipboard
+   tools) had no way in at all: Shell_NotifyIcon answered yes and showed nothing. A click is sent back to the
+   program's window as the callback message it asked for, in the form its NIM_SETVERSION chose (version 4: the event
+   in lParam's low word, the icon id in its high word, the pointer position in wParam; older: id in wParam, the
+   mouse message in lParam), so the program opens its own menu or window as it does on Windows. */
+@interface W64Tray : NSObject { @public w64win *w; uint32_t uid, msg, ver, bseq; int bopen; NSStatusItem *si; } @end
+@implementation W64Tray
+- (void)post:(uint32_t)ev at:(const int32_t *)p {
+    if (!W(w) || !msg) return;
+    if (ver >= 4) w_user32_PostMessageW(w, msg, (uint64_t)(uint16_t)p[0] | (uint64_t)(uint16_t)p[1] << 16, (int64_t)(ev | uid << 16));
+    else w_user32_PostMessageW(w, msg, uid, ev);
+}
+- (void)click:(id)sender {
+    NSEvent *e = NSApp.currentEvent; int32_t p[2]; w_user32_GetCursorPos(p);
+    int right = e.type == NSEventTypeRightMouseUp || e.type == NSEventTypeRightMouseDown || (e.modifierFlags & NSEventModifierFlagControl);
+    if (right) { [self post:0x204 at:p]; [self post:0x205 at:p]; if (ver >= 3) [self post:0x7B at:p]; }   /* R down, R up, WM_CONTEXTMENU */
+    else { [self post:0x201 at:p]; [self post:0x202 at:p]; if (ver >= 4) [self post:0x400 at:p]; }        /* L down, L up, NIN_SELECT */
+}
+@end
+static W64Tray *g_tray[32];
+static NSImage *tray_img(gobj *ic) {
+    if ((uint64_t)ic <= 0x10000 || (uint64_t)ic >= 0xffff800000000000ull || ic->kind != 8 || !ic->px || ic->w <= 0 || ic->h <= 0) return nil;
+    int w = ic->w, h = ic->h;
+    NSBitmapImageRep *r = [[NSBitmapImageRep alloc] initWithBitmapDataPlanes:0 pixelsWide:w pixelsHigh:h bitsPerSample:8 samplesPerPixel:4 hasAlpha:YES isPlanar:NO colorSpaceName:NSDeviceRGBColorSpace bytesPerRow:w * 4 bitsPerPixel:32];
+    uint8_t *d = r.bitmapData; for (int i = 0; i < w * h; i++) { uint32_t v = ic->px[i]; d[4*i] = v >> 16; d[4*i+1] = v >> 8; d[4*i+2] = v; d[4*i+3] = v >> 24; }
+    NSImage *im = [[NSImage alloc] initWithSize:NSMakeSize(18, 18)]; [im addRepresentation:r]; return im;
+}
+/* ---- balloon tips (NIF_INFO) become Mac notifications. Greenshot says "saved to <file>" this way and opens the file
+   when the balloon is clicked; with NIF_INFO ignored the program saved silently. The notification goes through
+   UNUserNotificationCenter (loaded at run time); if the user has not allowed notifications for the app, that is said
+   once on stderr and the program carries on. The program hears what a Windows balloon would tell it, through the
+   tray icon's callback message: NIN_BALLOONSHOW when it is shown, NIN_BALLOONUSERCLICK when it is clicked, and
+   NIN_BALLOONTIMEOUT when its time is over (uTimeout held to Windows' 10-30 s) or a newer balloon replaces it. A
+   program that hooks a click handler per balloon and drops it on close (Greenshot) depends on that close. A timed-out
+   notification is taken out of Notification Center, so a click never reaches a handler meant for a newer one. */
+#include <objc/runtime.h>
+@protocol W64UNCenter + (id)currentNotificationCenter; - (void)setDelegate:(id)d; - (void)requestAuthorizationWithOptions:(NSUInteger)o completionHandler:(void (^)(BOOL, NSError *))h;
+- (void)addNotificationRequest:(id)r withCompletionHandler:(void (^)(NSError *))h; - (void)removeDeliveredNotificationsWithIdentifiers:(NSArray *)i; - (void)removePendingNotificationRequestsWithIdentifiers:(NSArray *)i; @end
+@protocol W64UNContent - (void)setTitle:(NSString *)s; - (void)setBody:(NSString *)s; - (void)setUserInfo:(NSDictionary *)u; - (void)setSound:(id)s; - (NSDictionary *)userInfo; @end
+@protocol W64UNRequest + (id)requestWithIdentifier:(NSString *)i content:(id)c trigger:(id)t; - (id)content; - (NSString *)identifier; @end
+@protocol W64UNResponse - (id)notification; - (NSString *)actionIdentifier; @end
+@protocol W64UNNote - (id)request; @end
+@protocol W64UNSound + (id)defaultSound; @end
+@interface W64Note : NSObject @end
+static W64Tray *tray_find(uint64_t w, uint32_t uid) { for (int i = 0; i < 32; i++) if (g_tray[i] && (uint64_t)g_tray[i]->w == w && g_tray[i]->uid == uid) return g_tray[i]; return nil; }
+static id note_center(void) {
+    static id c; static int tried; static W64Note *dg;
+    if (tried) return c; tried = 1;
+    if (!NSBundle.mainBundle.bundleIdentifier) { fprintf(stderr, "w64: balloon tips: the program runs outside an app bundle, so no notifications\n"); return nil; }
+    dlopen("/System/Library/Frameworks/UserNotifications.framework/UserNotifications", RTLD_LAZY);
+    Class k = NSClassFromString(@"UNUserNotificationCenter"); if (!k) { fprintf(stderr, "w64: balloon tips: no UserNotifications on this system\n"); return nil; }
+    Protocol *pr = objc_getProtocol("UNUserNotificationCenterDelegate"); if (pr) class_addProtocol([W64Note class], pr);
+    c = [[(Class<W64UNCenter>)k currentNotificationCenter] retain]; dg = [W64Note new]; [(id<W64UNCenter>)c setDelegate:dg];
+    [(id<W64UNCenter>)c requestAuthorizationWithOptions:(1 << 2) | (1 << 1) completionHandler:^(BOOL ok, NSError *e) {   /* alert, sound */
+        if (!ok) fprintf(stderr, "w64: balloon tips: notifications are not allowed for this app (System Settings > Notifications)%s%s\n", e ? ": " : "", e ? e.localizedDescription.UTF8String : ""); }];
+    return c;
+}
+static NSString *note_id(W64Tray *t, uint32_t seq) { return [NSString stringWithFormat:@"w64tray-%llx-%u-%u", (unsigned long long)(uint64_t)t->w, t->uid, seq]; }
+static void tray_balloon_close(W64Tray *t) {   /* the pending balloon, if any, is over */
+    if (!t->bopen) return; t->bopen = 0;
+    int32_t p[2]; w_user32_GetCursorPos(p); [t post:0x404 at:p];   /* NIN_BALLOONTIMEOUT */
+    id c = note_center(); if (c) { NSArray *ids = @[note_id(t, t->bseq)]; [(id<W64UNCenter>)c removeDeliveredNotificationsWithIdentifiers:ids]; [(id<W64UNCenter>)c removePendingNotificationRequestsWithIdentifiers:ids]; }
+}
+static void tray_balloon(W64Tray *t, const uint8_t *d, uint32_t cb) {   /* on the main thread */
+    if (cb < 948) return;   /* NOTIFYICONDATAW before version 2 has no balloon */
+    uint16_t info[257], title[65]; uint32_t tmo = 0, iflags = 0; memcpy(info, d + 0x130, 512); info[256] = 0; memcpy(&tmo, d + 0x330, 4); memcpy(title, d + 0x334, 128); title[64] = 0;
+    if (cb >= 952) memcpy(&iflags, d + 0x3b4, 4);
+    int ni = 0, nt = 0; while (info[ni]) ni++; while (title[nt]) nt++;
+    tray_balloon_close(t);
+    if (!ni) return;   /* an empty text takes the balloon down */
+    uint32_t seq = ++t->bseq; t->bopen = 1; int32_t p[2]; w_user32_GetCursorPos(p); [t post:0x402 at:p];   /* NIN_BALLOONSHOW */
+    id c = note_center();
+    if (c) {
+        id ct = [NSClassFromString(@"UNMutableNotificationContent") new];
+        [(id<W64UNContent>)ct setTitle:nt ? [NSString stringWithCharacters:title length:nt] : (t->si.button.toolTip ?: @"")];
+        [(id<W64UNContent>)ct setBody:[NSString stringWithCharacters:info length:ni]];
+        [(id<W64UNContent>)ct setUserInfo:@{@"w": @((uint64_t)t->w), @"u": @(t->uid), @"s": @(seq)}];
+        if (!(iflags & 0x10)) { id snd = [(Class<W64UNSound>)NSClassFromString(@"UNNotificationSound") defaultSound]; if (snd) [(id<W64UNContent>)ct setSound:snd]; }   /* NIIF_NOSOUND */
+        id rq = [(Class<W64UNRequest>)NSClassFromString(@"UNNotificationRequest") requestWithIdentifier:note_id(t, seq) content:ct trigger:nil];
+        static int said;
+        [(id<W64UNCenter>)c addNotificationRequest:rq withCompletionHandler:^(NSError *e) { if (e && !said++) fprintf(stderr, "w64: balloon tips: notification not shown: %s\n", e.localizedDescription.UTF8String); }];
+        [ct release];
+    }
+    if (tmo < 10000) tmo = 10000; if (tmo > 30000) tmo = 30000;
+    uint64_t w = (uint64_t)t->w; uint32_t uid = t->uid;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)tmo * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{ W64Tray *x = tray_find(w, uid); if (x && x->bseq == seq) tray_balloon_close(x); });
+}
+@implementation W64Note
+- (void)userNotificationCenter:(id)c willPresentNotification:(id)n withCompletionHandler:(void (^)(NSUInteger))done { done((1 << 4) | (1 << 3) | (1 << 1)); }   /* banner, list, sound: shown while the app is in front too */
+- (void)userNotificationCenter:(id)c didReceiveNotificationResponse:(id)r withCompletionHandler:(void (^)(void))done {
+    NSDictionary *u = [(id<W64UNContent>)[(id<W64UNRequest>)[(id<W64UNNote>)[(id<W64UNResponse>)r notification] request] content] userInfo];
+    uint64_t w = [u[@"w"] unsignedLongLongValue]; uint32_t uid = [u[@"u"] unsignedIntValue], seq = [u[@"s"] unsignedIntValue];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        W64Tray *t = tray_find(w, uid);
+        if (t && t->bopen && t->bseq == seq) { t->bopen = 0; int32_t p[2]; w_user32_GetCursorPos(p); [t post:0x405 at:p]; }   /* NIN_BALLOONUSERCLICK */
+    });
+    done();
+}
+@end
+W64(shell32, Shell_NotifyIconW, int, uint32_t m, const uint8_t *d) {
+    if (!d) return 0;
+    uint32_t cb, uid, fl, cbm; w64win *w; gobj *ic; memcpy(&cb, d, 4); memcpy(&w, d + 8, 8); memcpy(&uid, d + 16, 4); memcpy(&fl, d + 20, 4); memcpy(&cbm, d + 24, 4); memcpy(&ic, d + 32, 8);
+    if (getenv("W64_TRACE") || getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: Shell_NotifyIcon %u id %u flags %#x icon %p\n", m, uid, fl, (void *)ic);
+    __block int ok = 0;
+    on_main(^{
+        int k = -1, fr = -1;
+        for (int i = 0; i < 32; i++) { if (g_tray[i] && g_tray[i]->w == w && g_tray[i]->uid == uid) k = i; if (!g_tray[i] && fr < 0) fr = i; }
+        if (m == 0 && k < 0) {                                         /* NIM_ADD */
+            if (fr < 0) return;
+            W64Tray *t = [W64Tray new]; t->w = w; t->uid = uid; t->si = [[[NSStatusBar systemStatusBar] statusItemWithLength:NSSquareStatusItemLength] retain];   /* the bar does not keep it */
+            t->si.button.target = t; t->si.button.action = @selector(click:); [t->si.button sendActionOn:NSEventMaskLeftMouseUp | NSEventMaskRightMouseUp];
+            t->si.button.imageScaling = NSImageScaleProportionallyUpOrDown; g_tray[fr] = t; k = fr;
+        } else if (m == 0) return;                                     /* already there: Windows refuses a second add */
+        if (k < 0) return;
+        W64Tray *t = g_tray[k];
+        if (m == 2) { tray_balloon_close(t); [[NSStatusBar systemStatusBar] removeStatusItem:t->si]; [t->si release]; [t release]; g_tray[k] = nil; ok = 1; return; }   /* NIM_DELETE */
+        if (m == 4) { uint32_t v = 0; if (cb > 820) memcpy(&v, d + 816, 4); t->ver = v; ok = 1; return; }          /* NIM_SETVERSION */
+        if (m == 3) { ok = 1; return; }                                /* NIM_SETFOCUS */
+        if (fl & 1) t->msg = cbm;                                      /* NIF_MESSAGE */
+        if (fl & 2) { NSImage *im = tray_img(ic); if (im) t->si.button.image = im; else if (!t->si.button.image) t->si.button.title = @"●"; }   /* NIF_ICON */
+        if (fl & 4) { uint16_t tip[129]; memcpy(tip, d + 40, 256); tip[128] = 0; int n = 0; while (n < 128 && tip[n]) n++; t->si.button.toolTip = [NSString stringWithCharacters:tip length:n]; }
+        if (fl & 8) { uint32_t st, sm; memcpy(&st, d + 296, 4); memcpy(&sm, d + 300, 4); if (sm & 1) t->si.visible = !(st & 1); }   /* NIS_HIDDEN */
+        if (fl & 0x10) tray_balloon(t, d, cb);                         /* NIF_INFO */
+        ok = 1;
+    });
+    return ok;
+}
+/* Test hook for DAISY's own test runs: W64_TEST_KEYS="<ms>:<vk>,<vk>,..." presses keys in this program's focused
+   window after <ms> (hex or decimal virtual-key codes; 0x28 Down, 9 Tab, 0x0d Return). The keys go into this program's
+   own message queue only, never to the system. Unset, nothing runs. */
+static int hk_fire(unsigned vk);   /* the hot key block below */
+static void hk_report(unsigned vk);
+static w64win *g_seen[512]; static int g_nseen;
+static int g_tskip;   /* a failed "s" or a button not clicked: the "b", "?" and "x" after it are skipped (said so) until the next "@" */
+static void test_seen_now(void) { g_nseen = 0; for (int i = 0; i < g_nw && g_nseen < 512; i++) if (g_w[i] && W(g_w[i]) && !g_w[i]->parent && g_w[i]->win && g_w[i]->win.isVisible) g_seen[g_nseen++] = g_w[i]; }
+static int test_seen(w64win *w) { for (int i = 0; i < g_nseen; i++) if (g_seen[i] == w) return 1; return 0; }
+static w64win *test_button(w64win *w, const char *c) { if (!w) return 0; for (w64win *k = w->kid; k; k = k->next) { if (strcasestr(k->cls, "BUTTON") && w_user32_IsWindowVisible(k)) { uint16_t t[256]; char b[256]; w_user32_GetWindowTextW(k, t, 256); nrw(t, b, sizeof b); if (strcasestr(b, c)) return k; } w64win *r = test_button(k, c); if (r) return r; } return 0; }
+static int test_onscreen(w64win *w) { while (w->parent) w = w->parent; NSWindow *n = w->win; return n && n.isVisible; }   /* a read only: a sync to the main queue waited forever on the program's own loop */   /* its top-level window is on screen (not WinForms' hidden parking window) */
+static int64_t test_rank(w64win *w) { int64_t r = (int64_t)w->rw * w->rh; if (!strcasecmp(w->cls, "SysListView32") && w->ctl && ((lview *)w->ctl)->n > 0) r += 1ll << 40; return r; }   /* a list with items first */
+static void *test_keys(void *a) {
+    const char *e = a; int ms = atoi(e); const char *p = strchr(e, ':'); usleep((useconds_t)ms * 1000); w64win *tgt = 0;   /* the window "@" chose: the program may move its focus meanwhile */
+    /* "@Class" moves the focus to this program's largest visible window whose class contains Class (WinForms
+       superclasses the common controls: WindowsForms10.SysListView32.app.0...); "!x/y" clicks there (client pixels) */
+    while (p && *++p) {
+        if (*p == '@') { char c[64]; int k = 0; for (p++; *p && *p != ',' && k < 63; p++) c[k++] = *p; c[k] = 0; g_tskip = 0;
+            w64win *best = 0; int lst = !!strcasestr("SysListView32", c);
+            for (int tries = 0; tries < 600 && !best; tries++) {   /* wait (up to 60 s) for the window: a program's load time varies run to run */
+            if (tries) usleep(100000);
+            for (int i = 0; i < g_nw; i++) if (g_w[i] && W(g_w[i]) && strcasestr(g_w[i]->cls, c) && w_user32_IsWindowVisible(g_w[i]) && test_onscreen(g_w[i]) && (!best || test_rank(g_w[i]) > test_rank(best))) best = g_w[i];   /* the largest visible one */
+            if (lst) best = w64_test_list && W(w64_test_list) && w64_test_list->ctl && ((lview *)w64_test_list->ctl)->n > 0 ? w64_test_list : 0; }   /* the list on screen with items */
+            if (best) { w64win *o = g_focus; if (o) post(o, 0x8, (uint64_t)best, 0); g_focus = best; post(best, 0x7, (uint64_t)o, 0); tgt = best; }
+            if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test focus %s -> %p (%s, rank %lld, class %s, list %p n %d)\n", c, (void *)g_focus, best ? "found" : "not found", best ? (long long)test_rank(best) : 0ll, best ? best->cls : "", (void *)w64_test_list, w64_test_list && w64_test_list->ctl ? ((lview *)w64_test_list->ctl)->n : -1); }
+        else if (*p == 's') { static uint8_t lv[88]; int n = (int)strtol(p + 1, (char **)&p, 10); memset(lv, 0, sizeof lv); *(uint32_t *)lv = 8; *(int32_t *)(lv + 4) = n; *(uint32_t *)(lv + 12) = 3; *(uint32_t *)(lv + 16) = 3;
+            /* LVM_SETITEMSTATE adds to the selection: clear it first, or the program still reads the old item as selected */
+            { static uint8_t lc[88]; *(uint32_t *)lc = 8; *(uint32_t *)(lc + 16) = 3; w64win *f0 = tgt && W(tgt) ? tgt : g_focus; if (f0) post(f0, 0x102b, (uint64_t)-1, (int64_t)lc); }
+            /* the program may rebuild its list after loading (KeePass does): check the item took, else retry on the list now on screen */
+            int sel_ok = 0; for (int tries = 0, held = 0; tries < 30; tries++) {   /* done when the selection has held for 2 s (the program may refill the list) */
+                w64win *f = tgt && W(tgt) ? tgt : g_focus; if (!f) break;
+                if (tries && strcasestr(f->cls, "SysListView32")) { lview *t = f->ctl; if (W(f) && t && n < t->n && t->i[n].st & 2) { if (++held >= 4) { sel_ok = 1; break; } usleep(500000); continue; } held = 0;
+                    if (w64_test_list && W(w64_test_list) && w64_test_list != f) { tgt = f = w64_test_list; g_focus = f; post(f, 0x7, 0, 0); } }
+                post(f, 0x102b, (uint64_t)n, (int64_t)lv);   /* LVM_SETITEMSTATE: selected + focused */
+                usleep(500000); }
+            g_tskip = !sel_ok; fprintf(stderr, "w64: test select %d %s\n", n, sel_ok ? "held" : "failed"); }
+        else if (*p == 'w') { usleep((useconds_t)strtol(p + 1, (char **)&p, 10) * 1000); }   /* "w<ms>": wait */
+        else if (*p == '#') {   /* "#path.png": save the top-level window's own pixels (no screen-recording permission needed) */
+            char path[512]; int k = 0; for (p++; *p && *p != ',' && k < 511; p++) path[k++] = *p; path[k] = 0;
+            w64win *f = tgt && W(tgt) ? tgt : g_focus; uint32_t *px = 0; int sw = 0, sh = 0;
+            if (f && w64_surface(top(f), &px, &sw, &sh) && px && sw > 0 && sh > 0) @autoreleasepool {
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB(); CGContextRef c = CGBitmapContextCreate(px, sw, sh, 8, sw * 4, cs, kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little);
+                CGImageRef im = c ? CGBitmapContextCreateImage(c) : 0; if (im) { NSBitmapImageRep *r = [[[NSBitmapImageRep alloc] initWithCGImage:im] autorelease]; [[r representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:@(path) atomically:YES]; CGImageRelease(im); }
+                if (c) CGContextRelease(c); CGColorSpaceRelease(cs); }
+            if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test picture %dx%d -> %s\n", sw, sh, path); }
+        else if (*p == '!') { int x = (int)strtol(p + 1, (char **)&p, 10), y = *p == '/' ? (int)strtol(p + 1, (char **)&p, 10) : 0; w64win *f = tgt && W(tgt) ? tgt : g_focus;
+            if (f) { int64_t l = (int64_t)((uint16_t)x | (uint32_t)(uint16_t)y << 16); post(f, 0x201, 1, l); post(f, 0x202, 0, l); }
+            if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test click %d,%d in %p\n", x, y, (void *)f); }
+        else if (*p == 'h') {   /* "h<vk>": the program's global hot key for that key fires (WM_HOTKEY, as RegisterHotKey's owner gets it) */
+            /* the program registers its hot keys when it has started (after a first-run dialog, if it shows one):
+               up to 30 s for this one to be registered */
+            unsigned vk = (unsigned)strtoul(p + 1, (char **)&p, 0); int id = -1;
+            for (int tries = 0; tries < 300 && (id = hk_fire(vk)) < 0; tries++) usleep(100000);
+            if (id >= 0) fprintf(stderr, "w64: test hotkey 0x%x fired\n", vk);
+            else hk_report(vk); }
+        else if (*p == '^') {   /* "^<vk>": the key with Control held (Ctrl+Tab, Ctrl+C) */
+            unsigned vk = (unsigned)strtoul(p + 1, (char **)&p, 0); w64win *f = tgt && W(tgt) ? tgt : g_focus;
+            g_key[0x11] = 0x80; if (f) { post(f, 0x100, 0x11, 1); post(f, 0x100, vk, 1); post(f, 0x101, vk, (int64_t)0xc0000001); post(f, 0x101, 0x11, (int64_t)0xc0000001); }
+            usleep(400000); g_key[0x11] = 0;   /* held until the program has read its messages */
+            if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test ctrl+0x%x to %p\n", vk, (void *)f); }
+        else if (*p == 'c') {   /* "c<x>/<y>": the pointer is there for this program (screen coordinates); the real one does not move */
+            int x = (int)strtol(p + 1, (char **)&p, 10), y = *p == '/' ? (int)strtol(p + 1, (char **)&p, 10) : 0;
+            g_tcur[0] = x; g_tcur[1] = y; g_tcur_on = 1; w64win *f = tgt && W(tgt) ? tgt : g_focus;
+            if (f) { int32_t q[2] = {x, y}; w_user32_ScreenToClient(f, q); post(f, 0x200, 0, (int64_t)((uint16_t)q[0] | (uint32_t)(uint16_t)q[1] << 16)); }
+            if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test pointer %d,%d\n", x, y); }
+        else if (*p == 't') {   /* "t": the first tray icon is right-clicked (its menu opens) */
+            p++; __block int ok = 0; dispatch_semaphore_t sem = dispatch_semaphore_create(0);   /* bounded: a main thread that never runs Cocoa is said, not waited on */
+            dispatch_async(dispatch_get_main_queue(), ^{ for (int i = 0; i < 32 && !ok; i++) if (g_tray[i]) { int32_t q[2]; w_user32_GetCursorPos(q); [g_tray[i] post:0x204 at:q]; [g_tray[i] post:0x205 at:q]; if (g_tray[i]->ver >= 3) [g_tray[i] post:0x7B at:q]; ok = 1; } dispatch_semaphore_signal(sem); });
+            int late = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC)) != 0;
+            fprintf(stderr, "w64: test tray menu %s\n", late ? "missing: the main thread did not answer in 10 s" : ok ? "opened" : "missing: no tray icon"); }
+        else if (*p == 'n') { p++; test_seen_now(); }
+        else if (*p == 'p') { p++;   /* "p": the Mac pasteboard's types now (a later step may replace what the program put there) */
+            NSString *ty = [[[NSPasteboard generalPasteboard] types] componentsJoinedByString:@","] ?: @"";
+            fprintf(stderr, "w64: test pasteboard %s\n", ty.UTF8String); }   /* "n": remember the windows on screen now, for "?" */
+        else if (*p == '?') {   /* "?<text>": wait up to 30 s for a window of this program on screen whose title holds text; "?" alone: one not on screen at the last "n". It becomes the target. */
+            char c[128]; int k = 0; for (p++; *p && *p != ',' && k < 127; p++) c[k++] = *p; c[k] = 0;
+            if (g_tskip) { fprintf(stderr, "w64: test window \"%s\" skipped\n", c); goto next; }
+            w64win *got = 0; char title[256] = "";
+            for (int tries = 0; tries < 300 && !got; tries++) { if (tries) usleep(100000);
+                for (int i = 0; i < g_nw && !got; i++) { w64win *w = g_w[i]; if (!w || !W(w) || w->parent || w->msgonly || !test_onscreen(w)) continue;
+                    uint16_t t[256]; w_user32_GetWindowTextW(w, t, 256); nrw(t, title, sizeof title);
+                    if (k ? strcasestr(title, c) != 0 : !test_seen(w)) got = w; } }
+            if (got) { w64win *o = g_focus; if (o) post(o, 0x8, (uint64_t)got, 0); g_focus = got; post(got, 0x7, (uint64_t)o, 0); tgt = got; }
+            fprintf(stderr, "w64: test window \"%s\" %s%s%s\n", c, got ? "found: \"" : "missing", got ? title : "", got ? "\"" : ""); }
+        else if (*p == 'b') {   /* "b<text>": the button whose text holds text, in the target window, is clicked (BM_CLICK) */
+            char c[128]; int k = 0; for (p++; *p && *p != ',' && k < 127; p++) c[k++] = *p; c[k] = 0;
+            if (g_tskip) { fprintf(stderr, "w64: test button \"%s\" skipped\n", c); goto next; }
+            w64win *f = tgt && W(tgt) ? top(tgt) : g_focus ? top(g_focus) : 0, *got = test_button(f, c);
+            int en = got && w_user32_IsWindowEnabled(got);
+            if (en) post(got, 0xf5, 0, 0); else g_tskip = 1;
+            fprintf(stderr, "w64: test button \"%s\" %s\n", c, !got ? "missing" : en ? "clicked" : "disabled"); }
+        else if (*p == 'x') { p++; if (g_tskip) { fprintf(stderr, "w64: test close skipped\n"); goto next; } w64win *f = tgt && W(tgt) ? top(tgt) : 0; if (f) post(f, 0x10, 0, 0); fprintf(stderr, "w64: test close %s\n", f ? "sent" : "missing: no target"); tgt = 0; }
+        else if (*p == 'e') {   /* "e": other Mac programs' windows as the program sees them, and one of them captured */
+            p++; fw_snap(); int n = 0; fwin *first = 0; char t8[256] = "";
+            pthread_mutex_lock(&g_fwm); for (int i = 0; i < g_nfz; i++) if (g_fz[i].f) { if (!first) first = g_fz[i].f; n++; } pthread_mutex_unlock(&g_fwm);
+            int iw = 0, ih = 0; if (first) { uint16_t t[256]; fw_text(first, t, 256); nrw(t, t8, sizeof t8); CGImageRef im = window_image(first->id, first->w, first->h); if (im) { iw = (int)CGImageGetWidth(im); ih = (int)CGImageGetHeight(im); CGImageRelease(im); } }
+            /* without Screen Recording permission (granted per app, by a person, in System Settings) a window's
+               picture is empty: said, so a test reports it as unknown rather than failed */
+            bool (*pre)(void) = (bool (*)(void))dlsym(RTLD_DEFAULT, "CGPreflightScreenCaptureAccess");
+            fprintf(stderr, "w64: test foreign windows %d, first \"%s\", picture %dx%d, screen recording %s\n", n, t8, iw, ih,
+                    !pre ? "unknown" : pre() ? "allowed" : "not allowed"); }
+        else { unsigned vk = (unsigned)strtoul(p, (char **)&p, 0); if (!vk) break;
+            w64win *f = tgt && W(tgt) ? tgt : g_focus; if (f) { post(f, 0x100, vk, 1); post(f, 0x101, vk, (int64_t)0xc0000001); }
+            if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: test key 0x%x to %p\n", vk, (void *)f); }
+    next:
+        usleep(300000); if (*p != ',') break; }
+    return 0; }
+__attribute__((constructor)) static void test_keys_start(void) { const char *e = getenv("W64_TEST_KEYS"); pthread_t t; if (e && *e && strchr(e, ':')) pthread_create(&t, 0, test_keys, (void *)e); }
+#endif
+
+#ifndef DAISY_W32
+/* ---- RegisterHotKey: a system-wide key, as Windows gives one. Carbon's hot keys (RegisterEventHotKey) need no
+   Accessibility permission, unlike an event tap; Carbon is opened at run time, so nothing more is linked. A press posts
+   WM_HOTKEY (wParam = id, lParam = virtual key << 16 | modifiers) to the window that registered it, or to the
+   registering thread when there is none. The key is the Mac key that sends that virtual key (km, inverted); Print
+   Screen, Scroll Lock and Pause are F13, F14 and F15, where a Mac's full keyboard has them. Ctrl is Command, as in
+   every converted desktop program's shortcuts; the Windows key is Control. */
+#include <Carbon/Carbon.h>
+#include <dlfcn.h>
+static void hk_err(uint32_t e) { uint8_t *t = w64_teb(); if (t) *(uint32_t *)(t + 0x68) = e; }   /* the thread's last error */
+typedef struct { void *hw; int id; uint32_t mod, vk, tid; EventHotKeyRef ref; } hotkey_t;
+static hotkey_t g_hot[256]; static int g_nhot; static pthread_mutex_t g_hotm = PTHREAD_MUTEX_INITIALIZER;
+static int g_hkcalls, g_hkrefused;   /* for the test hook's report */
+/* the test hook's report when its key is not registered: what the program did register and how many calls it made
+   (a key never asked for, or one refused) */
+static void hk_report(unsigned vk) {
+    char b[600]; int n = 0; pthread_mutex_lock(&g_hotm);
+    for (int i = 0; i < g_nhot && n < 500; i++) if (g_hot[i].ref) n += snprintf(b + n, sizeof b - (size_t)n, " 0x%x/%x", g_hot[i].vk, g_hot[i].mod);
+    pthread_mutex_unlock(&g_hotm); b[n] = 0;
+    fprintf(stderr, "w64: test hotkey 0x%x not registered (30 s); %d RegisterHotKey calls, %d refused; registered:%s\n", vk, g_hkcalls, g_hkrefused, n ? b : " none");
+}
+static OSStatus (*hk_reg)(UInt32, UInt32, EventHotKeyID, EventTargetRef, OptionBits, EventHotKeyRef *);
+static OSStatus (*hk_unreg)(EventHotKeyRef);
+static int hk_mac_key(uint32_t vk) {
+    switch (vk) { case 0x2c: return 0x69; case 0x91: return 0x6b; case 0x13: return 0x71;   /* Print Screen, Scroll Lock, Pause */
+                  case 0x7c: return 0x69; case 0x7d: return 0x6b; case 0x7e: return 0x71; case 0x7f: return 0x6a; case 0x80: return 0x40; case 0x81: return 0x4f; case 0x82: return 0x50; }   /* F13-F19 */
+    for (int k = 0; k < 128; k++) if (km[k][0] == vk) return k;
+    return -1;
+}
+/* the test hook's "h<vk>": the hot key registered for that key fires, as if pressed */
+static int hk_fire(unsigned vk) {
+    pthread_mutex_lock(&g_hotm); hotkey_t h = {0}; int found = -1;
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].ref && g_hot[i].vk == vk) { h = g_hot[i]; found = i; break; }
+    pthread_mutex_unlock(&g_hotm);
+    if (found < 0) return -1;
+    int64_t lp = (int64_t)(h.vk << 16 | (h.mod & 0xf));
+    if (h.hw) w_user32_PostMessageW(h.hw, 0x312, (uint64_t)h.id, lp); else w_user32_PostThreadMessageW(h.tid, 0x312, (uint64_t)h.id, lp);
+    return found;
+}
+static OSStatus hk_event(EventHandlerCallRef next, EventRef ev, void *ud) {
+    OSStatus (*gp)(EventRef, EventParamName, EventParamType, EventParamType *, ByteCount, ByteCount *, void *) = dlsym(RTLD_DEFAULT, "GetEventParameter");
+    EventHotKeyID hid; if (!gp || gp(ev, kEventParamDirectObject, typeEventHotKeyID, NULL, sizeof hid, NULL, &hid)) return eventNotHandledErr;
+    pthread_mutex_lock(&g_hotm); hotkey_t h = {0}; int found = 0;
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].ref && (uint32_t)i == hid.id) { h = g_hot[i]; found = 1; break; }
+    pthread_mutex_unlock(&g_hotm);
+    if (!found) return eventNotHandledErr;
+    int64_t lp = (int64_t)(h.vk << 16 | (h.mod & 0xf));
+    if (h.hw) w_user32_PostMessageW(h.hw, 0x312, (uint64_t)h.id, lp); else w_user32_PostThreadMessageW(h.tid, 0x312, (uint64_t)h.id, lp);
+    return noErr;
+}
+static int hk_init(void) {
+    static int state; if (state) return state > 0;
+    void *c = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_LAZY);
+    OSStatus (*inst)(EventTargetRef, EventHandlerUPP, ItemCount, const EventTypeSpec *, void *, EventHandlerRef *) = c ? dlsym(c, "InstallEventHandler") : 0;
+    EventTargetRef (*app)(void) = c ? dlsym(c, "GetApplicationEventTarget") : 0;
+    hk_reg = c ? dlsym(c, "RegisterEventHotKey") : 0; hk_unreg = c ? dlsym(c, "UnregisterEventHotKey") : 0;
+    state = -1;
+    if (!inst || !app || !hk_reg || !hk_unreg) { fprintf(stderr, "w64: RegisterHotKey: Carbon's hot keys are not available\n"); return 0; }
+    EventTypeSpec t = {kEventClassKeyboard, kEventHotKeyPressed};
+    __block OSStatus r = -1;
+    dispatch_block_t b = ^{ r = inst(app(), hk_event, 1, &t, NULL, NULL); };
+    if ([NSThread isMainThread]) b(); else dispatch_sync(dispatch_get_main_queue(), b);
+    if (r) { fprintf(stderr, "w64: RegisterHotKey: InstallEventHandler failed (%d)\n", (int)r); return 0; }
+    state = 1; return 1;
+}
+static int hk_register(void *w, int id, uint32_t mod, uint32_t vk);
+U(RegisterHotKey, int, void *w, int id, uint32_t mod, uint32_t vk) {
+    __atomic_add_fetch(&g_hkcalls, 1, __ATOMIC_RELAXED);
+    int r = hk_register(w, id, mod, vk);
+    if (!r) __atomic_add_fetch(&g_hkrefused, 1, __ATOMIC_RELAXED);
+    if (getenv("W64_TRACE_TEST")) fprintf(stderr, "w64: RegisterHotKey %p id %d mod 0x%x vk 0x%x -> %s (%s thread)\n", w, id, mod, vk, r ? "registered" : "refused", pthread_main_np() ? "main" : "a program");
+    return r;
+}
+static int hk_register(void *w, int id, uint32_t mod, uint32_t vk) {
+    int key = hk_mac_key(vk & 0xff); if (key < 0 || !hk_init()) { hk_err(1409); return 0; }   /* ERROR_HOTKEY_ALREADY_REGISTERED: what a program shows the user */
+    UInt32 m = (mod & 2 ? cmdKey : 0) | (mod & 1 ? optionKey : 0) | (mod & 4 ? shiftKey : 0) | (mod & 8 ? controlKey : 0);
+    pthread_mutex_lock(&g_hotm);
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].ref && g_hot[i].hw == w && g_hot[i].id == id) { pthread_mutex_unlock(&g_hotm); hk_err(1409); return 0; }
+    int slot = -1; for (int i = 0; i < g_nhot; i++) if (!g_hot[i].ref) { slot = i; break; }
+    if (slot < 0 && g_nhot < 256) slot = g_nhot++;
+    pthread_mutex_unlock(&g_hotm);
+    if (slot < 0) { hk_err(1409); return 0; }
+    __block EventHotKeyRef ref = 0; __block OSStatus r = -1; EventHotKeyID hid = {'DASY', (UInt32)slot};
+    dispatch_block_t b = ^{ r = hk_reg((UInt32)key, m, hid, ((EventTargetRef (*)(void))dlsym(RTLD_DEFAULT, "GetApplicationEventTarget"))(), 0, &ref); };
+    if ([NSThread isMainThread]) b(); else dispatch_sync(dispatch_get_main_queue(), b);
+    if (r || !ref) { hk_err(1409); return 0; }   /* taken by another program, as Windows answers */
+    pthread_mutex_lock(&g_hotm); g_hot[slot] = (hotkey_t){w, id, mod, vk & 0xff, self(), ref}; pthread_mutex_unlock(&g_hotm);
+    return 1;
+}
+U(UnregisterHotKey, int, void *w, int id) {
+    EventHotKeyRef ref = 0;
+    pthread_mutex_lock(&g_hotm);
+    for (int i = 0; i < g_nhot; i++) if (g_hot[i].ref && g_hot[i].hw == w && g_hot[i].id == id) { ref = g_hot[i].ref; g_hot[i].ref = 0; break; }
+    pthread_mutex_unlock(&g_hotm);
+    if (!ref) { hk_err(1419); return 0; }   /* ERROR_HOTKEY_NOT_REGISTERED */
+    dispatch_block_t b = ^{ hk_unreg(ref); };
+    if ([NSThread isMainThread]) b(); else dispatch_sync(dispatch_get_main_queue(), b);
+    return 1;
+}
+#endif
+
+/* ---- the keyboard layout (ToUnicode, MapVirtualKey type 2) and injected input (SendInput) */
+#include <Carbon/Carbon.h>
+#include <dlfcn.h>
+/* the current layout's character table, read on the Mac main thread (the input-source calls belong there) and kept;
+   another thread uses the copy it last read */
+static CFDataRef g_klay; static pthread_mutex_t g_klm = PTHREAD_MUTEX_INITIALIZER;
+static void klay_refresh(void) {
+    static void *(*cur)(void); static void *(*prop)(void *, CFStringRef); static CFStringRef *key; static int tried;
+    if (!tried) { tried = 1; void *c = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_LAZY);
+        if (c) { cur = (void *(*)(void))dlsym(c, "TISCopyCurrentKeyboardLayoutInputSource"); prop = (void *(*)(void *, CFStringRef))dlsym(c, "TISGetInputSourceProperty"); key = (CFStringRef *)dlsym(c, "kTISPropertyUnicodeKeyLayoutData"); } }
+    if (!cur || !prop || !key || pthread_main_np() != 1) return;
+    void *src = cur(); if (!src) return; CFDataRef d = (CFDataRef)prop(src, *key);
+    pthread_mutex_lock(&g_klm); if (d && d != g_klay) { if (g_klay) CFRelease(g_klay); g_klay = (CFDataRef)CFRetain(d); } pthread_mutex_unlock(&g_klm); CFRelease((CFTypeRef)src); }
+/* the Mac key that gives a virtual key: the one last seen for it, else the first in the table */
+static int mac_code(uint32_t vk) { vk &= 255; if (g_code[vk]) return g_code[vk]; for (int i = 0; i < 128; i++) if (km[i][0] == vk) return i; return -1; }
+/* ToUnicode: the characters the key gives with the modifier state of ks (Shift, Caps Lock, Alt as Option, Ctrl+Alt
+   as AltGr), through the Mac's current layout (UCKeyTranslate), with dead keys kept per thread as Windows keeps them
+   (-1 for a dead key). It gave lower-case letters and digits only: Shift+A was 'a', punctuation nothing. */
+static __thread UInt32 g_dead;
+static int vk_chars(uint32_t vk, uint32_t sc, const uint8_t *ks, uint16_t *o, int n, uint32_t f) {
+    if (!o || n < 1) return 0; if (sc & 0x8000) return 0;   /* a key going up gives nothing */
+    if (pthread_main_np() == 1) klay_refresh();
+    int code = mac_code(vk); if (code < 0) return 0;
+    static UInt32 (*kbt)(void); static OSStatus (*tr)(const UCKeyboardLayout *, UInt16, UInt16, UInt32, UInt32, OptionBits, UInt32 *, UniCharCount, UniCharCount *, UniChar *); static int tried;
+    if (!tried) { tried = 1; void *c = dlopen("/System/Library/Frameworks/CoreServices.framework/CoreServices", RTLD_LAZY); if (c) tr = dlsym(c, "UCKeyTranslate"); void *k = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_LAZY); if (k) kbt = (UInt32 (*)(void))dlsym(k, "LMGetKbdType"); }
+    uint8_t z[256] = {0}; if (!ks) ks = z;
+    int shift = (ks[0x10] | ks[0xa0] | ks[0xa1]) & 0x80, caps = ks[0x14] & 1, ctrl = (ks[0x11] | ks[0xa2] | ks[0xa3]) & 0x80, alt = (ks[0x12] | ks[0xa4] | ks[0xa5]) & 0x80;
+    UInt32 mods = (shift ? shiftKey : 0) | (caps ? alphaLock : 0) | (alt ? optionKey : 0);   /* Ctrl+Alt is AltGr: the Option layer */
+    UniChar buf[8]; UniCharCount len = 0; UInt32 dead = (f & 4) ? 0 : g_dead; OSStatus r = -1;
+    pthread_mutex_lock(&g_klm); CFDataRef lay = g_klay ? (CFDataRef)CFRetain(g_klay) : 0; pthread_mutex_unlock(&g_klm);
+    if (lay && tr) { r = tr((const UCKeyboardLayout *)CFDataGetBytePtr(lay), (UInt16)code, kUCKeyActionDown, (mods >> 8) & 0xff, kbt ? kbt() : 0, 0, &dead, 8, &len, buf); CFRelease(lay); }
+    if (r) {   /* no layout: the US one, letters and digits and the common punctuation */
+        static const char *us = "asdfhgzxcv\0bqweryt123465=97-80]ou[ip\0lj'k;\\,/nm.\0 `", *US = "ASDFHGZXCV\0BQWERYT!@#$^%+(&_*)}OU{IP\0LJ\"K:|<?NM>\0 ~";
+        if (code < 51 && us[code]) { buf[0] = (UniChar)(shift ? US[code] : us[code]); if (caps && buf[0] >= 'a' && buf[0] <= 'z') buf[0] -= 32; else if (caps && shift && buf[0] >= 'A' && buf[0] <= 'Z') buf[0] += 32; len = 1; } dead = 0; }
+    if (!(f & 4)) g_dead = dead;
+    if (!len) return dead ? -1 : 0;
+    if (ctrl && !alt) {   /* Ctrl gives the control characters, as on Windows: Ctrl+A is 1, Ctrl+[ is ESC */
+        UniChar c = buf[0]; if (c >= 'a' && c <= 'z') c -= 32;
+        if (c >= '@' && c <= '_') { o[0] = (uint16_t)(c - '@'); return 1; } return 0; }
+    int k = (int)len < n ? (int)len : n; for (int i = 0; i < k; i++) o[i] = buf[i]; if (k < n) o[k] = 0; return k; }
+/* SendInput, keybd_event, mouse_event: the input goes to this program's own windows (the focused one), the way the
+   keyboard and mouse reach them, and changes the key state they read. Other programs are not reached (that needs the
+   Accessibility permission). INPUT is 40 bytes: type, then MOUSEINPUT (dx, dy, mouseData, dwFlags) or KEYBDINPUT
+   (wVk, wScan, dwFlags). */
+static void inject_key(uint32_t vk, uint32_t scan, uint32_t fl) {
+    w64win *w = g_focus; int up = fl & 2;
+    if (fl & 4) { if (!up && w) post(w, 0x102, scan, 1); return; }   /* KEYEVENTF_UNICODE: the character itself */
+    if (fl & 8) { for (int i = 0; i < 128; i++) if ((km[i][1] & 0xff) == (scan & 0xff)) { vk = km[i][0]; break; } }
+    vk &= 255; if (!vk) return; uint32_t g = vk >= 0xa0 && vk <= 0xa1 ? 0x10 : vk >= 0xa2 && vk <= 0xa3 ? 0x11 : vk >= 0xa4 && vk <= 0xa5 ? 0x12 : vk;
+    if (!up && !g_key[vk]) g_tog[vk] ^= 1; g_key[vk] = up ? 0 : 0x80; if (g != vk) { uint32_t l = g == 0x10 ? 0xa0 : g == 0x11 ? 0xa2 : 0xa4; g_key[g] = (g_key[l] | g_key[l + 1]) & 0x80; }
+    if (!w) return; uint32_t sc = scan ? scan : w_user32_MapVirtualKeyW(vk, 0); int sys = g == 0x12 || (g_key[0x12] && g != 0x11);
+    post(w, (sys ? 0x104 : 0x100) + (up ? 1 : 0), g, 1 | (int64_t)(sc & 0xff) << 16 | (fl & 1 ? 1ll << 24 : 0) | (up ? 3ll << 30 : 0)); }
+static void inject_mouse(int32_t dx, int32_t dy, uint32_t data, uint32_t fl) {
+    int32_t p[2]; w_user32_GetCursorPos(p);
+    if (fl & 1) { if (fl & 0x8000) { NSSize sz = w64_screen(); p[0] = (int32_t)((int64_t)dx * (int64_t)sz.width / 65536); p[1] = (int32_t)((int64_t)dy * (int64_t)sz.height / 65536); } else { p[0] += dx; p[1] += dy; } }
+    w64win *w = g_focus; if (!w) return; int32_t q[2] = {p[0], p[1]}; w_user32_ScreenToClient(w, q); int64_t lp = (int64_t)((uint32_t)(uint16_t)q[0] | (uint32_t)(uint16_t)q[1] << 16);
+    static const struct { uint32_t f, m, vk, down; } b[] = {{2, 0x201, 1, 1}, {4, 0x202, 1, 0}, {8, 0x204, 2, 1}, {0x10, 0x205, 2, 0}, {0x20, 0x207, 4, 1}, {0x40, 0x208, 4, 0}};
+    if (fl & 1) post(w, 0x200, 0, lp);
+    for (unsigned i = 0; i < sizeof b / sizeof *b; i++) if (fl & b[i].f) { g_key[b[i].vk] = b[i].down ? 0x80 : 0; uint64_t k = (g_key[1] ? 1 : 0) | (g_key[2] ? 2 : 0) | (g_key[0x10] ? 4 : 0) | (g_key[0x11] ? 8 : 0) | (g_key[4] ? 16 : 0); post(w, b[i].m, k, lp); }
+    if (fl & 0x800) post(w, 0x20a, (uint64_t)(uint16_t)(int16_t)data << 16, (int64_t)((uint32_t)(uint16_t)p[0] | (uint32_t)(uint16_t)p[1] << 16)); }
+static uint32_t w64_sendinput(uint32_t n, const uint8_t *in, int size) {
+    if (!in || size < 28) { u32err(87); return 0; }
+    for (uint32_t i = 0; i < n; i++) { const uint8_t *e = in + (size_t)i * (size_t)size; uint32_t type; memcpy(&type, e, 4); const uint8_t *u = e + (size >= 40 ? 8 : 4);
+        if (type == 0) { int32_t dx, dy; uint32_t d, fl; memcpy(&dx, u, 4); memcpy(&dy, u + 4, 4); memcpy(&d, u + 8, 4); memcpy(&fl, u + 12, 4); inject_mouse(dx, dy, d, fl); }
+        else if (type == 1) { uint16_t vk, sc; uint32_t fl; memcpy(&vk, u, 2); memcpy(&sc, u + 2, 2); memcpy(&fl, u + 4, 4); inject_key(vk, sc, fl); } }
+    return n; }
+/* a thread that is not one DAISY started (the 32-bit runtime has no such list): taken as running */
+__attribute__((weak)) int w64_tid_state(uint32_t tid) { (void)tid; return -1; }
