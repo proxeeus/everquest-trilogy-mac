@@ -55,10 +55,9 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     `g_modex, g_modey`. Pointer positions go through `mode_px`. Full screen is the same window without a frame over the
     whole screen, not a macOS Space, so the client's mode changes do not animate. The app is now marked as Retina-aware;
     ordinary windows keep one pixel to a point (`viewDidChangeBackingProperties`).
-19. Processor use, as a share of one core at 1280x800 or below, standing still in the world: 157% at first (East
-    Commonlands), 56 to 68% after the first three changes below (same place), 37% (Great Divide) and 43% (West Commonlands) after the
-    fourth (other zones, so not an exact comparison: Thurgadina needed 84 to 88% before the fourth). `scripts/measure.py` takes the
-    figure and says what each thread does.
+19. Processor use, as a share of one core, standing in East Commonlands: 157% at first (640x480), 56 to 68% after the
+    first three changes below (1280x800), 47% after the fourth (1280x800). Also after the fourth: 43% in West
+    Commonlands, 37% in Great Divide. `scripts/measure.py` takes the figure and says what each thread does.
     - One full core was the client's sound listener thread (004ee325), which only looks at a flag and calls Sleep(0). A
       thread that comes straight back 50 times now sleeps a millisecond (k32_core.c `give_way`).
     - 12% was Miles' music timer, whose SuspendThread searched every function's name each time.
