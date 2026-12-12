@@ -1,6 +1,6 @@
 # Technical notes
 
-Addresses are those of the original modules. File names are in DAISY (`runtime/`, `w64/`) after the patch.
+Addresses are those of the original modules. File names are those in `daisy/` (`runtime/`, `w64/`).
 
 ## What was fixed or added, and why
 1. A Windows NULL was a non-NULL pointer on arm64 (`P(0)`, pe2.h).
