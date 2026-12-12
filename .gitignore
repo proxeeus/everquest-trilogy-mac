@@ -13,6 +13,9 @@
 /tests/av/game*/
 /tests/av/run*/
 /tests/av/build*/
+/tests/modes/game*/
+/tests/modes/run*/
+/tests/modes/build*/
 /tests/fonts/rend
 __pycache__/
 *.exe
@@ -20,3 +23,5 @@ __pycache__/
 *.bmp
 .DS_Store
 !/tests/av/run.sh
+!/tests/modes/run.sh
+!/tests/modes/pixels.sh

@@ -14,10 +14,10 @@ The client's source code was never released, and this is not a remake. Three par
 |---|---|
 | The game: `eqgame.exe` and its login, 3D engine, sound, music and video modules | Your copy. The original Intel machine code, translated once, ahead of time, into Apple silicon code |
 | The translator and most of "Windows on the Mac" | [DAISY](https://github.com/nullmoth/daisy) by NullMoth Systems |
-| What DAISY lacked or got wrong for this game | This repository: `patches/daisy-eq.patch`, about 950 lines |
+| What DAISY lacked or got wrong for this game | This repository: `patches/daisy-eq.patch` |
 
 The patch adds a Direct3D 7 layer drawn by Metal (`runtime/d3d7.m`), text sized and shaped as Windows does it, a set of
-older Windows functions (`runtime/oldapi.c`), a pointer that follows the Mac's (`runtime/eqclient.c`), and fixes to
+older Windows functions (`runtime/oldapi.c`), a pointer that follows the Mac's and the Mac's resolutions (`runtime/eqclient.c`), and fixes to
 memory, files, windows, 2D graphics and sound. Each is explained in [docs/TECHNICAL.md](docs/TECHNICAL.md).
 
 ## What it needs
@@ -53,13 +53,31 @@ open "EverQuest Trilogy.app"
 The first build takes a few minutes. Your game folder is only read. The server is the one in your `eqhost.txt`, and the
 app starts the client with `patchme` by itself. Settings changed in the game are kept in `client/`.
 
+## Resolutions and full screen
+
+**RESOLUTION** in the game's Options goes through 640x480 and four sizes made for your screen. On a 14-inch MacBook Pro:
+1280x800, 1512x945, 2048x1280 and 3024x1890. They have the screen's shape without the strip beside the camera. 1512x945
+and 3024x1890 are the sharpest, as each game pixel is a whole number of screen pixels; text at 3024x1890 is very small.
+In 2001 the two largest sizes were for game staff only; here every character has them.
+
+Press **F10** in the world for the view without the stone frame, which uses the whole size. The stone frame and the pages
+outside the world are 640x480 pictures: SCREENS SAME in Options shows them filling the window or in the middle of the
+larger size.
+
+**Full screen:** the green button, Control-Command-F or View > Enter Full Screen. It is remembered. The window can also be
+dragged to any size.
+
+Each size keeps its own window positions in `client/eqclient.ini`. There, under `[Defaults]`, `MacResolutions=FALSE` brings
+back the sizes of 2001 and `MacResolutions=1280x800,1440x900,1680x1050,1920x1200` sets your own four, smallest first.
+
 ## State
 
 | Works | Not tried yet | Missing |
 |---|---|---|
-| Login, server and character select | Zoning, combat, long sessions | Full screen (it plays in a window) |
-| The world in 3D, chat, name plates | Other versions of the client | EAX, DirectMusic, gamma |
-| Sound effects and music | Other Macs and macOS versions | Low processor use: about 1.5 cores now |
+| Login, server and character select | Zoning, combat, long sessions | EAX, DirectMusic, gamma |
+| The world in 3D, chat, name plates | Other versions of the client | |
+| Sound effects and music | Other Macs and macOS versions | |
+| The Mac's resolutions, window and full screen | Screens other than a MacBook's own | |
 
 ## Folders
 
@@ -68,6 +86,8 @@ app starts the client with `patchme` by itself. Settings changed in the game are
 - `scripts/`: `build.sh`, `mkapp.sh`, `launch.sh` (both, then open), and tools for studying the client
 - `tests/av/run.sh`: text, colours, sound, music and file handles, with no login. `tests/fonts/run.sh <screenshot.bmp>`:
   chat text against a Windows screenshot, pixel by pixel
+- `tests/modes/run.sh`: every resolution in a window; `full`: in full screen; `press`: the green button and the shortcut
+- `tests/modes/pixels.sh`: 2D drawing, pixel by pixel, with no window
 - `docs/TECHNICAL.md`: how the client works, every fix and why, known gaps, how to trace a problem
 
 `client/`, `daisy/`, `build/`, `venv/` and the app are made on your Mac and ignored by git, which takes only the files

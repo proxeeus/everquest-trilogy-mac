@@ -42,12 +42,37 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     (proven by comparing a recorded session with spell_4.wav). Now every duplicate is a handle of its own, and files
     share their position (k32_core.c, k32_files.c; avtest "DUP"). Confirmed by ear and in a recording.
 
+17. Resolutions. The client knows five sizes, as constants in its code: 107 in eqgame.exe (the mode switch 0040e58b, the
+    tests that choose a window layout, where a 640x480 page sits on a larger screen) and 16 in eqgfx_dx7.dll
+    (t3dChangeDeviceResolution). `daisy/runtime/imm/<link time>.txt` lists each one. The translator takes those values
+    from `pe2_imm[]` instead, and stops the build if one is not where the list says. `runtime/eqclient.c` fills the table
+    before the client's first instruction: modes 1 to 4 are sizes macOS has for this screen, in its shape without the
+    strip beside the camera. The menu's labels and the layouts' section names are rewritten in memory, and a size with no
+    layout yet gets one made from the 1024x768 one. Everything else in the client asks for the width and height of the
+    moment, the camera's shape too (the resolution button's staff check, 0045d9af, is given a stand-in, as the client kept
+    its two largest sizes for staff): a wider screen shows less above and below, not a stretched picture.
+18. The game's window is scaled (win.h `mode_place`, `mode_layout`): points per game pixel `g_modek`, the picture's corner
+    `g_modex, g_modey`. Pointer positions go through `mode_px`. Full screen is the same window without a frame over the
+    whole screen, not a macOS Space, so the client's mode changes do not animate. The app is now marked as Retina-aware;
+    ordinary windows keep one pixel to a point (`viewDidChangeBackingProperties`).
+19. Processor use, from profiles of a character standing in East Commonlands: 157% of a core before, 56 to 68% after the
+    first three changes below; the fourth is measured only by `tests/modes/pixels.sh` for correctness so far.
+    - One full core was the client's sound listener thread (004ee325), which only looks at a flag and calls Sleep(0). A
+      thread that comes straight back 50 times now sleeps a millisecond (k32_core.c `give_way`).
+    - 12% was Miles' music timer, whose SuspendThread searched every function's name each time.
+    - The copy of each frame to the screen is drawn by the GPU (`d3d7_copy`), and 2D calls wait for the GPU only when it
+      draws into the surface concerned. Showing 3024x1890 then holds 56 frames a second in `tests/modes/run.sh`.
+    - For each piece of text the whole surface was copied out and back, and each letter shaped again. GDI now draws on a
+      32-bit surface itself (`w64_bitmap_over`), letters are kept (`ft_pic`), and copies that leave out a colour go
+      through a plain loop.
+    The converted game code itself needs about a quarter of a core at 640x480.
+
 ## Known gaps and tracing
 To trace a problem, add these to LSEnvironment in mkapp.sh and take them out afterwards: `PE2_TRACE=1` (files, modules),
 `PE2_TRACE_SND=1` (each sound with its time and distance), `PE2_SND_DUMP=<file>` (the mixer's output, 20 MB a minute),
-`DAISY_DD_TRACE=1` (surfaces and 3D), `W64_TRACE=1` (windows). All are off.
+`DAISY_DD_TRACE=1` (surfaces and 3D), `W64_TRACE=1` (windows), `W64_MODE_TRACE=1` (where the game's picture is in its window). All are off.
 
-Other gaps: DirectMusic and EAX (the game goes on without them), gamma, full-screen display, high CPU use.
+Other gaps: DirectMusic and EAX (the game goes on without them), gamma.
 
 # How the client is made
 

@@ -10,7 +10,7 @@ cat > "$C/Info.plist" <<PL
 <key>CFBundleName</key><string>EverQuest Trilogy</string><key>CFBundleDisplayName</key><string>EverQuest Trilogy</string>
 <key>CFBundleIdentifier</key><string>local.eqtrilogy.client</string><key>CFBundleExecutable</key><string>eqgame</string>
 <key>CFBundlePackageType</key><string>APPL</string><key>CFBundleVersion</key><string>1</string><key>CFBundleShortVersionString</key><string>0.1</string>
-<key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><false/>
+<key>LSMinimumSystemVersion</key><string>13.0</string><key>NSHighResolutionCapable</key><true/>
 <key>LSEnvironment</key><dict><key>W64_ARGS</key><string>patchme</string><key>PE2_WINDOWED</key><string>1</string></dict>
 </dict></plist>
 PL

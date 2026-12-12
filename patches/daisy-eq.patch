@@ -1,3 +1,69 @@
+diff --git a/pe2mac/lift_a64.py b/pe2mac/lift_a64.py
+index 7533e9f..30d51c6 100644
+--- a/pe2mac/lift_a64.py
++++ b/pe2mac/lift_a64.py
+@@ -170,6 +170,7 @@ class Lifter:
+         # store release, which is x86's order; nostack leaves accesses addressed only by the stack pointer plain (and
+         # push/pop/call/ret); none is the weak arm64 order of before (single-threaded programs, measuring the cost)
+         self.order = os.environ.get('DAISY_A64_ORDER', 'tso')
++        self.imm_table, self.imm_done = read_imm(rw.pe), set()
+         if self.order not in ORDER_POLICIES:
+             raise SystemExit(f'DAISY_A64_ORDER={self.order}: one of {", ".join(ORDER_POLICIES)}')
+         self.unaligned = os.environ.get('DAISY_A64_UNALIGNED', '1') != '0'
+@@ -1666,7 +1667,7 @@ class Lifter:
+         # each file declares only the blocks it names: one header declaring every block was re-read by every file
+         # (ScummVM: 3.7 million blocks, a 256 MB header, 3 GB and most of the time per file, about 4 hours in all)
+         with open(os.path.join(outdir, f'{prefix}.h'), 'w') as f:
+-            f.write(gen + '#pragma once\n' + g64 + '#include "x86cpu.h"\n' + (KEEP_HELPERS if self.precise else ''))
++            f.write(gen + '#pragma once\n' + g64 + '#include "x86cpu.h"\n' + ('extern uint32_t pe2_imm[];\n' if self.imm_table else '') + (KEEP_HELPERS if self.precise else ''))
+         def decls(names): return ''.join(f'__attribute__((visibility("hidden"))) void {n}(cpu_t *c);\n' for n in sorted(names))
+         named = re.compile(r'\b' + re.escape(prefix) + r'_B[0-9a-f]+\b')
+         files = []
+@@ -1909,6 +1910,11 @@ class Lifter:
+                 self.unimpl[f'{i.mnemonic}:{type(e).__name__}'].append(i.address)
+                 self.vexmiss += opcode_byte(i) in (0xc4, 0xc5) and i.mnemonic not in VEX_UNOFFERED
+                 lines, ends = stop, True
++            if rva in self.imm_table:
++                # a constant the runtime chooses (runtime/imm): its C takes the value from pe2_imm[] instead
++                v, k = self.imm_table[rva]; was = hx(v); n = sum(ln.count(was) for ln in lines)
++                if n != 1: raise SystemExit(f'imm: {i.address:#x} {i.mnemonic} {i.op_str}: {was} occurs {n} times')
++                lines = [ln.replace(was, f'pe2_imm[{k}]') for ln in lines]; self.imm_done.add(rva)
+             out += ['    ' + ln for ln in lines]
+             if ends:
+                 break
+@@ -2751,6 +2757,22 @@ _arith()
+ 
+ 
+ 
++IMM_NAMES = 'whxypqab'
++def read_imm(pe):
++    """runtime/imm/<link time>.txt: {rva: (constant, entry of pe2_imm[])} for the one build of a module it was made from
++    (the file's addresses are those of the module's own image base). Entry "w3" is mode 3's width: eight names for each
++    of four modes."""
++    try: h = struct.unpack_from('<I', pe.b, 0x3c)[0]; ts, own = struct.unpack_from('<I', pe.b, h + 8)[0], struct.unpack_from('<I', pe.b, h + 24 + 28)[0]
++    except (struct.error, AttributeError): return {}
++    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'runtime', 'imm', f'{ts:08x}.txt')
++    if not os.path.exists(p): return {}
++    t = {}
++    for ln in open(p):
++        f = ln.split('#')[0].split()
++        if f: t[int(f[0], 16) - own] = (int(f[1], 16), 31 + int(f[2][1:]) if f[2][0] == 's' else (int(f[2][1:]) - 1) * 8 + IMM_NAMES.index(f[2][0]))   # s1: the first after the modes'
++    return t
++
++
+ def lift(path, prefix, outdir, base=None):
+     with open(path, 'rb') as f:
+         b = f.read(4096)
+@@ -2785,6 +2807,9 @@ def main():
+         bad += len(v)
+     for k, v in sorted(lf.unimpl.items(), key=lambda kv: -len(kv[1])):
+         print(f'  UNLIFTED {k}: {len(v)} e.g. ' + ' '.join(f'{x:#x}' for x in v[:6]))
++    if lf.imm_table:
++        print(f'  constants from the runtime: {len(lf.imm_done)} of {len(lf.imm_table)}')
++        if set(lf.imm_table) - lf.imm_done: raise SystemExit('imm: not lifted: ' + ' '.join(f'{x:#x}' for x in sorted(set(lf.imm_table) - lf.imm_done)))
+     print(f'  problems total: {bad}, unlifted instructions: {sum(len(v) for v in lf.unimpl.values())}')
+ 
+ 
 diff --git a/runtime/client_misc.c b/runtime/client_misc.c
 index 0c9aafb..3d57600 100644
 --- a/runtime/client_misc.c
@@ -22,10 +88,10 @@ index 0c9aafb..3d57600 100644
      extern uint32_t pe2_xaudio2_object(const uint32_t *g);   /* runtime/xaudio32.c: XAudio2 2.0-2.7 */
 diff --git a/runtime/d3d7.m b/runtime/d3d7.m
 new file mode 100644
-index 0000000..c9c2757
+index 0000000..e5a2b90
 --- /dev/null
 +++ b/runtime/d3d7.m
-@@ -0,0 +1,422 @@
+@@ -0,0 +1,437 @@
 +/* Direct3D 7 for 32-bit programs, drawn by Metal.
 +
 +   A 3D target is an ordinary DirectDraw surface (runtime/ddraw.m) whose pixels the GPU draws into where they are: on
@@ -112,7 +178,8 @@ index 0000000..c9c2757
 +"  if (!ok) discard_fragment(); if (u.fogon) cur.rgb = mix(u.fog.rgb, cur.rgb, i.s.a); return cur; }\n"
 +"fragment float4 fc(constant float4 &c [[buffer(1)]]) { return c; }\n"
 +"struct C { float4 p [[position]]; };\n"
-+"vertex C vc(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { C o; o.p = float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, z, 1.0); return o; }\n";
++"vertex C vc(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { C o; o.p = float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, z, 1.0); return o; }\n"
++"fragment float4 fp(C i [[stage_in]], texture2d<float> t [[texture(0)]]) { return float4(t.read(uint2(i.p.xy)).rgb, 1.0); }\n";
 +
 +static int gpu(void) {
 +    if (g_mtl) return g_lib != nil;
@@ -150,6 +217,20 @@ index 0000000..c9c2757
 +    id<MTLTexture> t = [b newTextureWithDescriptor:td offset:0 bytesPerRow:(NSUInteger)s->pitch]; [b release];
 +    if (!t) ONCE("no texture over a target's memory\n");
 +    s->rt = t; return t;
++}
++int d3d7_copy(ddsurf *s, IOSurfaceRef to, void **tex) {
++    static id<MTLRenderPipelineState> p; if (!s->gpu_mem || !s->px || !gpu()) return 0; id<MTLTexture> from = target_of(s); if (!from) return 0;
++    @autoreleasepool {
++        if (!p) { MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease]; pd.vertexFunction = [[g_lib newFunctionWithName:@"vc"] autorelease]; pd.fragmentFunction = [[g_lib newFunctionWithName:@"fp"] autorelease];
++            pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm; p = [g_mtl newRenderPipelineStateWithDescriptor:pd error:nil]; if (!p) return 0; }
++        if (!*tex) { MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:IOSurfaceGetWidth(to) height:IOSurfaceGetHeight(to) mipmapped:NO];
++            td.storageMode = MTLStorageModeShared; td.usage = MTLTextureUsageRenderTarget; *tex = [g_mtl newTextureWithDescriptor:td iosurface:to plane:0]; if (!*tex) { ONCE("no texture over the screen's picture\n"); return 0; } }
++        end_pass(); if (!g_cb) g_cb = [[g_q commandBuffer] retain];
++        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor]; rp.colorAttachments[0].texture = (id<MTLTexture>)*tex; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
++        id<MTLRenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:rp]; float z = 0;
++        [e setRenderPipelineState:p]; [e setVertexBytes:&z length:4 atIndex:0]; [e setFragmentTexture:from atIndex:0]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
++    }
++    return 1;
 +}
 +static id<MTLTexture> depth_of(ddsurf *z, int w, int h, int *fresh) {
 +    if (z->depth && z->depth_w == w && z->depth_h == h) return (id<MTLTexture>)z->depth;
@@ -449,7 +530,7 @@ index 0000000..c9c2757
 +NATIVE(d3dv7impl, GetClipPlane, 3) { if (a[1] < 6 && a[2]) memcpy(P(a[2]), V(a[0])->planes[a[1]], 16); return D3D_OK; }
 +NATIVE(d3dv7impl, GetInfo, 4) { return 1; }
 diff --git a/runtime/ddraw.m b/runtime/ddraw.m
-index b7725ba..5e18a68 100644
+index b7725ba..e7b9a25 100644
 --- a/runtime/ddraw.m
 +++ b/runtime/ddraw.m
 @@ -7,12 +7,10 @@
@@ -528,10 +609,14 @@ index b7725ba..5e18a68 100644
      s->pitch = ((s->w * (s->bpp / 8)) + 3) & ~3;
      s->px = lo_alloc((uint32_t)(s->pitch * s->h ? s->pitch * s->h : 4), 1);
      return s->px != 0;
-@@ -184,6 +158,13 @@ static void attach_layer(dddev *d) {
+@@ -183,6 +157,39 @@ static void attach_layer(dddev *d) {
+         [v.layer addSublayer:ly]; [CATransaction commit];
      };
      if (pthread_main_np()) at(); else dispatch_sync(dispatch_get_main_queue(), at);
- }
++#ifdef PE2_GUI32
++    void w64_mode_placed(void); if (d->mode_set) w64_mode_placed();
++#endif
++}
 +uint32_t dd_px_to_bgra(const ddsurf *s, uint32_t v) {
 +    uint32_t c = to_bgra(s, v); if (!s->amask) return c;
 +    uint32_t m = s->amask, sh = (uint32_t)__builtin_ctz(m), top = m >> sh, a = (v & m) >> sh;
@@ -539,16 +624,45 @@ index b7725ba..5e18a68 100644
 +}
 +uint32_t dd_surface7(ddsurf *s) { return s_ifc(s, 4); }
 +uint32_t dd_device7(dddev *d) { return dd_ifc(d, 3); }
++/* the next of three pictures the screen shows in turn, w x h */
++static IOSurfaceRef ring_next(dddev *d, int w, int h) {
++    if (w != d->rw || h != d->rh) {
++        for (int i = 0; i < 3; i++) { if (d->ring[i]) CFRelease(d->ring[i]); [(id)d->ringtex[i] release]; d->ringtex[i] = 0;
++            NSDictionary *p = @{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA') };
++            d->ring[i] = IOSurfaceCreate((CFDictionaryRef)p); }
++        d->rw = w; d->rh = h;
++    }
++    return d->ring[d->rcur = (d->rcur + 1) % 3];
++}
++static void put_up(dddev *d, IOSurfaceRef o) {
++    CFRetain(o); CALayer *ly = d->ly;
++    dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.contents = (id)o; [CATransaction commit]; CFRelease(o); });
++    d->last_show = mach_absolute_time(); d->dirty = 0;
++}
++/* a full-screen program's flip: the GPU itself draws the finished back buffer into the picture, with the frame's own
++   work (at 3024x1890 the processor's copy is 23 million bytes a frame). Ends the frame. 0: show() has to do it */
++static int show_gpu(dddev *d, ddsurf *s) {
++    if (!d || !(d->coop & 0x11)) return 0;
++    pthread_mutex_lock(&d->mu); attach_layer(d); int ok = 0;
++    if (d->ly) { IOSurfaceRef o = ring_next(d, s->w, s->h); ok = o && d3d7_copy(s, o, &d->ringtex[d->rcur]); d3d7_finish(); if (ok) put_up(d, o); }
++    pthread_mutex_unlock(&d->mu); return ok;
+ }
  static void show(dddev *d) {
      ddsurf *s = d->primary; if (!s || !s->px) return;
-     pthread_mutex_lock(&d->mu);
-@@ -203,11 +184,14 @@ static void show(dddev *d) {
-             d->ring[i] = IOSurfaceCreate((CFDictionaryRef)p); }
-         d->rw = w; d->rh = h;
+@@ -197,23 +204,17 @@ static void show(dddev *d) {
+         if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x0 + w > s->w) w = s->w - x0; if (y0 + h > s->h) h = s->h - y0;
      }
+     if (w <= 0 || h <= 0 || !d->ly) { pthread_mutex_unlock(&d->mu); return; }
+-    if (w != d->rw || h != d->rh) {
+-        for (int i = 0; i < 3; i++) { if (d->ring[i]) CFRelease(d->ring[i]);
+-            NSDictionary *p = @{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA') };
+-            d->ring[i] = IOSurfaceCreate((CFDictionaryRef)p); }
+-        d->rw = w; d->rh = h;
+-    }
+-    IOSurfaceRef o = d->ring[d->rcur]; d->rcur = (d->rcur + 1) % 3;
 +    static uint32_t *t16, t16_g;   /* every 16-bit colour as shown, for the channel masks it was made with */
 +    if (s->bpp == 16 && (!t16 || t16_g != s->gmask)) { if (!t16) t16 = malloc(65536 * 4); for (uint32_t v = 0; v < 65536; v++) t16[v] = to_bgra(s, v); t16_g = s->gmask; }
-     IOSurfaceRef o = d->ring[d->rcur]; d->rcur = (d->rcur + 1) % 3;
++    IOSurfaceRef o = ring_next(d, w, h); if (!o) { pthread_mutex_unlock(&d->mu); return; }
      IOSurfaceLock(o, 0, 0); uint8_t *dst = IOSurfaceGetBaseAddress(o); size_t dp = IOSurfaceGetBytesPerRow(o);
      for (int y = 0; y < h; y++) {
          uint32_t *row = (uint32_t *)(dst + y * dp);
@@ -556,8 +670,15 @@ index b7725ba..5e18a68 100644
 +        else if (s->bpp == 16) { const uint16_t *sr = (const uint16_t *)(s->px + (y0 + y) * s->pitch) + x0; for (int x = 0; x < w; x++) row[x] = t16[sr[x]]; }
          else for (int x = 0; x < w; x++) row[x] = to_bgra(s, get_px(s, x0 + x, y0 + y));
      }
-     IOSurfaceUnlock(o, 0, 0);
-@@ -259,6 +243,7 @@ static uint32_t enum_one(uint32_t cb, uint32_t ctx, int ex) {
+-    IOSurfaceUnlock(o, 0, 0);
+-    CFRetain(o); CALayer *ly = d->ly;
+-    dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.contents = (id)o; [CATransaction commit]; CFRelease(o); });
+-    d->last_show = mach_absolute_time(); d->dirty = 0;
++    IOSurfaceUnlock(o, 0, 0); put_up(d, o);
+     pthread_mutex_unlock(&d->mu);
+ }
+ /* a game that draws straight onto the primary (no flip) is shown at most 60 times a second, by a timer */
+@@ -259,6 +260,7 @@ static uint32_t enum_one(uint32_t cb, uint32_t ctx, int ex) {
  NATIVE(ddimpl, QueryInterface, 3) {
      dddev *d = IMPL(a[0]); uint32_t d1 = a[1] ? *(uint32_t *)P(a[1]) : 0; int sl = dd_slot_of(d1);
      if (d1 == 0) sl = VER(a[0]);                       /* IUnknown */
@@ -565,7 +686,7 @@ index b7725ba..5e18a68 100644
      if (sl < 0) { TR("QueryInterface %08x: no\n", d1); if (a[2]) PUTOBJ(a[2], 0); return DDERR_NOINTERFACE; }
      d->o.ref++; PUTOBJ(a[2], dd_ifc(d, sl)); return DD_OK;
  }
-@@ -274,6 +259,7 @@ static uint32_t enum_one(uint32_t cb, uint32_t ctx, int ex) {
+@@ -274,6 +276,7 @@ static uint32_t enum_one(uint32_t cb, uint32_t ctx, int ex) {
  }
  static void fill_pf(const ddsurf *s, uint8_t *pf) {
      memset(pf, 0, 32); uint32_t *u = (uint32_t *)pf; u[0] = 32;
@@ -573,7 +694,7 @@ index b7725ba..5e18a68 100644
      if (s->bpp == 8) { u[1] = 0x60; u[3] = 8; }       /* DDPF_RGB | DDPF_PALETTEINDEXED8 */
      else { u[1] = 0x40 | (s->amask ? 1 : 0); u[3] = (uint32_t)s->bpp; u[4] = s->rmask; u[5] = s->gmask; u[6] = s->bmask; u[7] = s->amask; }
  }
-@@ -284,11 +270,13 @@ static void fill_desc(const ddsurf *s, uint8_t *d, int v47) {
+@@ -284,11 +287,13 @@ static void fill_desc(const ddsurf *s, uint8_t *d, int v47) {
      u[2] = (uint32_t)s->h; u[3] = (uint32_t)s->w; u[4] = (uint32_t)s->pitch;
      if (s->chain_n > 1) { u[1] |= 0x20; u[5] = (uint32_t)s->chain_n - 1; }
      if (s->has_srckey) { u[1] |= 0x10000; u[16] = s->srckey_lo; u[17] = s->srckey_hi; }
@@ -588,7 +709,7 @@ index b7725ba..5e18a68 100644
      set_format(s, bpp, 0, 0, 0, 0);
      if (!alloc_px(s)) { free(s); return 0; }
      return s;
-@@ -298,7 +286,9 @@ static void fill_desc(const ddsurf *s, uint8_t *d, int v47) {
+@@ -298,7 +303,9 @@ static void fill_desc(const ddsurf *s, uint8_t *d, int v47) {
      uint32_t *u = (uint32_t *)ds, fl = u[1], caps = (fl & 1) ? u[26] : 0;
      int slot = VER(a[0]) == 3 ? 4 : VER(a[0]) == 2 ? 3 : 0;   /* IDirectDraw7 makes IDirectDrawSurface7, 4 makes 4 */
      int bpp = d->mbpp;
@@ -599,7 +720,7 @@ index b7725ba..5e18a68 100644
      ddsurf *s;
      if (caps & 0x200) {                                /* the primary (and its back buffers) */
          s = surf_new(d, d->mw, d->mh, d->mbpp, caps | 0x8000 | 0x20); if (!s) return DDERR_OUTOFMEMORY;
-@@ -315,7 +305,18 @@ static void fill_desc(const ddsurf *s, uint8_t *d, int v47) {
+@@ -315,7 +322,18 @@ static void fill_desc(const ddsurf *s, uint8_t *d, int v47) {
          s = surf_new(d, w, h, bpp, caps ? caps : 0x40); if (!s) return DDERR_OUTOFMEMORY;
          if (fl & 0x1000) { uint32_t *pf = (uint32_t *)(ds + 72); if ((pf[1] & 0x40) && !(pf[1] & 0x20)) set_format(s, bpp, pf[4], pf[5], pf[6], (pf[1] & 1) ? pf[7] : 0); }
          if (fl & 0x10000) { s->has_srckey = 1; s->srckey_lo = u[16]; s->srckey_hi = u[17]; }
@@ -619,7 +740,27 @@ index b7725ba..5e18a68 100644
      }
      PUTOBJ(a[2], s_ifc(s, slot)); return DD_OK;
  }
-@@ -341,7 +342,9 @@ static void fill_desc(const ddsurf *s, uint8_t *d, int v47) {
+@@ -323,13 +341,15 @@ static void fill_desc(const ddsurf *s, uint8_t *d, int v47) {
+ NATIVE(ddimpl, EnumDisplayModes, 5) {
+     static const int m[][2] = {{320, 200}, {320, 240}, {640, 400}, {640, 480}, {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 800}, {1280, 960}, {1280, 1024}, {1366, 768}, {1600, 900}, {1600, 1200}, {1680, 1050}, {1920, 1080}};
+     static const int b[] = {8, 16, 32};
++    int n = (int)(sizeof m / sizeof *m), x[2]; int pe2_eq_mode(int i, int *w, int *h);   /* runtime/eqclient.c: the Mac's own sizes */
+     int v47 = VER(a[0]) >= 2; uint32_t sz = v47 ? 124 : 108; uint8_t *ds = lo_alloc(sz, 1);
+     const uint32_t *flt = P(a[2]);
+-    for (int i = 0; i < (int)(sizeof m / sizeof *m); i++) for (int j = 0; j < 3; j++) {
+-        if (flt && (flt[1] & 4) && flt[3] != (uint32_t)m[i][0]) continue;
+-        if (flt && (flt[1] & 2) && flt[2] != (uint32_t)m[i][1]) continue;
++    for (int i = 0; i < n || pe2_eq_mode(i - n, x, x + 1); i++) for (int j = 0; j < 3; j++) {
++        const int *q = i < n ? m[i] : x;
++        if (flt && (flt[1] & 4) && flt[3] != (uint32_t)q[0]) continue;
++        if (flt && (flt[1] & 2) && flt[2] != (uint32_t)q[1]) continue;
+         if (flt && (flt[1] & 0x1000) && ((uint32_t *)(flt + 18))[3] != (uint32_t)b[j]) continue;
+-        ddsurf t = {0}; t.w = m[i][0]; t.h = m[i][1]; set_format(&t, b[j], 0, 0, 0, 0); t.pitch = t.w * b[j] / 8;
++        ddsurf t = {0}; t.w = q[0]; t.h = q[1]; set_format(&t, b[j], 0, 0, 0, 0); t.pitch = t.w * b[j] / 8;
+         *(uint32_t *)ds = sz; fill_desc(&t, ds, v47); ((uint32_t *)ds)[1] |= 0x40000; ((uint32_t *)ds)[6] = 60;   /* REFRESHRATE */
+         uint32_t args[2] = {A32(ds), a[3]};
+         if (!(uint32_t)pe2_callback(a[4], args, 2)) { lo_free(ds); return DD_OK; }
+@@ -341,7 +361,9 @@ static void fill_desc(const ddsurf *s, uint8_t *d, int v47) {
  NATIVE(ddimpl, GetCaps, 3) {
      for (int k = 1; k <= 2; k++) { uint32_t *c = P(a[k]); if (!c) continue; uint32_t sz = c[0] ? c[0] : 380; if (sz > 400) sz = 400;
          memset(c, 0, sz); c[0] = sz; c[1] = 0x40 | 0x200 | 0x400000 | 0x04000000 | 0x8000;   /* BLT BLTSTRETCH COLORKEY BLTCOLORFILL PALETTE */
@@ -630,7 +771,7 @@ index b7725ba..5e18a68 100644
      return DD_OK;
  }
  NATIVE(ddimpl, GetDisplayMode, 2) {
-@@ -354,14 +357,25 @@ static void fill_desc(const ddsurf *s, uint8_t *d, int v47) {
+@@ -354,14 +376,25 @@ static void fill_desc(const ddsurf *s, uint8_t *d, int v47) {
  NATIVE(ddimpl, GetScanLine, 2) { if (a[1]) *(uint32_t *)P(a[1]) = 0; return DD_OK; }
  NATIVE(ddimpl, GetVerticalBlankStatus, 2) { static int t; if (a[1]) *(uint32_t *)P(a[1]) = (uint32_t)(t ^= 1); return DD_OK; }
  NATIVE(ddimpl, Initialize, 2) { return DD_OK; }
@@ -658,7 +799,7 @@ index b7725ba..5e18a68 100644
  }
  NATIVE(ddimpl, SetDisplayMode1, 4) { return set_mode(IMPL(a[0]), (int)a[1], (int)a[2], (int)a[3]); }
  NATIVE(ddimpl, SetDisplayMode, 6) { return set_mode(IMPL(a[0]), (int)a[1], (int)a[2], (int)a[3]); }
-@@ -414,7 +428,9 @@ static uint32_t set_mode(dddev *d, int w, int h, int bpp) {
+@@ -414,7 +447,9 @@ static uint32_t set_mode(dddev *d, int w, int h, int bpp) {
  NATIVE(ddsimpl, AddRef, 1) { return (uint32_t)++S(a[0])->o.ref; }
  NATIVE(ddsimpl, Release, 1) {
      ddsurf *s = S(a[0]); uint32_t r = (uint32_t)--s->o.ref;
@@ -669,7 +810,20 @@ index b7725ba..5e18a68 100644
      return r;
  }
  NATIVE(ddsimpl, AddAttachedSurface, 2) { ddsurf *s = S(a[0]), *t = S(a[1]); if (t->caps & 0x20000) s->zbuf = t; else if (!s->back) s->back = t; t->o.ref++; return DD_OK; }
-@@ -446,9 +462,12 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -437,6 +472,12 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+         if (same && !key && !mx && dw == sw && dr.l >= 0 && dr.r <= d->w && sr.l >= 0 && sr.r <= s->w) {
+             int bp = d->bpp / 8; memmove(d->px + ty * d->pitch + dr.l * bp, s->px + sy * s->pitch + sr.l * bp, (size_t)(dw * bp)); continue;
+         }
++        if (same && key && !mx && dw == sw && d->bpp >= 16 && d->bpp != 24 && dr.l >= 0 && dr.r <= d->w && sr.l >= 0 && sr.r <= s->w) {
++            void *to = d->px + ty * d->pitch + dr.l * (d->bpp / 8); const void *from = s->px + sy * s->pitch + sr.l * (s->bpp / 8);
++            if (d->bpp == 16) { uint16_t *q = to; const uint16_t *v = from; for (int x = 0; x < dw; x++) if (v[x] < klo || v[x] > khi) q[x] = v[x]; }
++            else { uint32_t *q = to; const uint32_t *v = from; for (int x = 0; x < dw; x++) if (v[x] < klo || v[x] > khi) q[x] = v[x]; }
++            continue;
++        }
+         for (int x = 0; x < dw; x++) {
+             int tx = dr.l + x; if (tx < 0 || tx >= d->w) continue;
+             int sx = sr.l + (mx ? (dw - 1 - x) : x) * sw / dw; if (sx < 0 || sx >= s->w) continue;
+@@ -446,14 +487,18 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
          }
      }
  }
@@ -677,21 +831,28 @@ index b7725ba..5e18a68 100644
  /* where a blit onto a windowed game's primary lands: the program gives desktop coordinates already */
  NATIVE(ddsimpl, Blt, 6) {
      ddsurf *d = S(a[0]); if (!d->px) return DDERR_GENERIC;
-+    d3d7_finish(); d->uniq++;
++    if (d->gpu_mem || (a[2] && S(a[2])->gpu_mem)) d3d7_finish(); d->uniq++;   /* a texture is copied when drawn with: nothing to wait for */
 +    if (ops()) { const int32_t *q = P(a[1]), *z = P(a[3]); fprintf(stderr, "ddraw: Blt to %p%s px %p [%d %d %d %d] from %p [%d %d %d %d] flags %#x\n", d, d->primary ? " (primary)" : "", d->px, q ? q[0] : -1, q ? q[1] : -1, q ? q[2] : -1, q ? q[3] : -1, a[2] ? (void *)S(a[2]) : 0, z ? z[0] : -1, z ? z[1] : -1, z ? z[2] : -1, z ? z[3] : -1, a[4]); }
      uint32_t fl = a[4]; const uint32_t *fx = P(a[5]); rc dr;
      if (!rect_of(d, a[1], &dr)) return DD_OK;
      if (fl & 0x400) {                                   /* DDBLT_COLORFILL */
-@@ -469,6 +488,8 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+         uint32_t c = fx ? fx[20] : 0;
+-        for (int y = dr.t < 0 ? 0 : dr.t; y < dr.b && y < d->h; y++) for (int x = dr.l < 0 ? 0 : dr.l; x < dr.r && x < d->w; x++) put_px(d, x, y, c);
++        int x0 = dr.l < 0 ? 0 : dr.l, y0 = dr.t < 0 ? 0 : dr.t, x1 = dr.r < d->w ? dr.r : d->w, bp = d->bpp / 8; if (x1 <= x0) return DD_OK;
++        for (int y = y0; y < dr.b && y < d->h; y++) if (y == y0) for (int x = x0; x < x1; x++) put_px(d, x, y, c); else memcpy(d->px + y * d->pitch + x0 * bp, d->px + y0 * d->pitch + x0 * bp, (size_t)((x1 - x0) * bp));
+     } else if (a[2]) {
+         ddsurf *s = S(a[2]); rc sr; if (!s->px || !rect_of(s, a[3], &sr)) return DD_OK;
+         int key = 0; uint32_t klo = 0, khi = 0;
+@@ -469,6 +514,8 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
  NATIVE(ddsimpl, BltBatch, 4) { return DDERR_UNSUPPORTED; }
  NATIVE(ddsimpl, BltFast, 6) {
      ddsurf *d = S(a[0]), *s = S(a[3]); if (!d->px || !s->px) return DDERR_GENERIC;
-+    d3d7_finish(); d->uniq++;
++    if (d->gpu_mem || s->gpu_mem) d3d7_finish(); d->uniq++;
 +    if (ops()) fprintf(stderr, "ddraw: BltFast to %p%s at %d,%d from %p flags %#x\n", d, d->primary ? " (primary)" : "", a[1], a[2], s, a[5]);
      rc sr; if (!rect_of(s, a[4], &sr)) return DD_OK;
      rc dr = {(int)a[1], (int)a[2], (int)a[1] + sr.r - sr.l, (int)a[2] + sr.b - sr.t};
      int key = (a[5] & 1) && s->has_srckey;
-@@ -479,8 +500,8 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -479,8 +526,8 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
  NATIVE(ddsimpl, DeleteAttachedSurface, 3) { ddsurf *s = S(a[0]); if (a[2] && s->zbuf == S(a[2])) s->zbuf = 0; return DD_OK; }
  NATIVE(ddsimpl, EnumAttachedSurfaces, 3) {
      ddsurf *s = S(a[0]); int sl = VER(a[0]);
@@ -702,7 +863,7 @@ index b7725ba..5e18a68 100644
          uint32_t sz = sl >= 3 ? 124 : 108; uint8_t *ds = lo_alloc(sz, 1); *(uint32_t *)ds = sz; fill_desc(list[i], ds, sl >= 3);
          list[i]->o.ref++; uint32_t args[3] = {s_ifc(list[i], sl), A32(ds), a[1]};
          uint32_t r = (uint32_t)pe2_callback(a[2], args, 3); lo_free(ds); if (!r) break;
-@@ -488,18 +509,30 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -488,18 +535,30 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
      return DD_OK;
  }
  NATIVE(ddsimpl, EnumOverlayZOrders, 4) { return DD_OK; }
@@ -720,15 +881,15 @@ index b7725ba..5e18a68 100644
 -    for (int i = 0; i < f->chain_n - 1; i++) f->chain[i]->px = f->chain[i + 1]->px;
 -    f->chain[f->chain_n - 1]->px = front;
 -    show(f->dd);
-+    d3d7_finish();
 +    /* a primary asked for in system memory has no hardware to swap buffers: DirectDraw emulates the flip by copying the
 +       back buffer to the screen, and the back buffer keeps its picture. EverQuest's login (caps 0xA18) draws each
 +       screen once and flips on; with swapped buffers it flickered between that screen and an empty one */
-+    if (f->caps & 0x800) { memcpy(f->chain[0]->px, f->chain[1]->px, (size_t)(f->pitch * f->h)); show(f->dd); if (!(a[2] & 8)) tick60(); return DD_OK; }
++    if (f->caps & 0x800) { d3d7_finish(); memcpy(f->chain[0]->px, f->chain[1]->px, (size_t)(f->pitch * f->h)); show(f->dd); if (!(a[2] & 8)) tick60(); return DD_OK; }
++    int shown = show_gpu(f->dd, f->chain[1]); if (!shown) d3d7_finish();
 +    ddsurf *c0 = f->chain[0]; uint8_t *front = c0->px, *fbase = c0->px_base; void *frt = c0->rt;
 +    for (int i = 0; i < f->chain_n - 1; i++) { ddsurf *x = f->chain[i], *y = f->chain[i + 1]; x->px = y->px; x->px_base = y->px_base; x->rt = y->rt; }
 +    ddsurf *cn = f->chain[f->chain_n - 1]; cn->px = front; cn->px_base = fbase; cn->rt = frt;
-+    show(f->dd); if (!(a[2] & 8)) tick60();   /* unless DDFLIP_NOVSYNC */
++    if (!shown) show(f->dd); if (!(a[2] & 8)) tick60();   /* unless DDFLIP_NOVSYNC */
      return DD_OK;
  }
  NATIVE(ddsimpl, GetAttachedSurface, 3) {
@@ -738,16 +899,41 @@ index b7725ba..5e18a68 100644
      if (!t) { if (a[2]) PUTOBJ(a[2], 0); return DDERR_NOTFOUND; }
      t->o.ref++; PUTOBJ(a[2], s_ifc(t, VER(a[0]))); return DD_OK;
  }
-@@ -516,7 +549,7 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -516,28 +575,35 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
     ReleaseDC. Where the window layer has no real drawing (the classic game runtime) the text is simply not drawn. */
  NATIVE(ddsimpl, GetDC, 2) {
      ddsurf *s = S(a[0]); if (!s->px || !a[1]) return DDERR_INVALIDPARAMS;
 -    if (s->dc) { PUTOBJ(a[1], s->dc); return DD_OK; }
-+    d3d7_finish(); if (s->dc) { PUTOBJ(a[1], s->dc); return DD_OK; }
++    if (s->gpu_mem) d3d7_finish(); if (s->dc) { PUTOBJ(a[1], s->dc); return DD_OK; }
      static pe2_fn cdc, dib, sel; if (!cdc) { cdc = pe2_native_fn("gdi32.dll", "CreateCompatibleDC"); dib = pe2_native_fn("gdi32.dll", "CreateDIBSection"); sel = pe2_native_fn("gdi32.dll", "SelectObject"); }
      if (!cdc || !dib || !sel) return DDERR_CANTCREATEDC;
      uint32_t z = 0; uint32_t dc = (uint32_t)cdc(&z); if (!dc) return DDERR_CANTCREATEDC;
-@@ -537,7 +570,7 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+-    uint32_t *bi = lo_alloc(40 + 16, 1); bi[0] = 40; bi[1] = (uint32_t)s->w; bi[2] = (uint32_t)-s->h; ((uint16_t *)bi)[6] = 1; ((uint16_t *)bi)[7] = 32;
++#ifdef PE2_GUI32
++    int over = s->bpp == 32 && s->rmask == 0xFF0000 && s->gmask == 0xFF00 && s->bmask == 0xFF && !s->amask;   /* GDI's own format: it draws on the surface itself */
++#else
++    int over = 0;
++#endif
++    uint32_t *bi = lo_alloc(40 + 16, 1); bi[0] = 40; bi[1] = over ? 1 : (uint32_t)s->w; bi[2] = over ? -1u : (uint32_t)-s->h; ((uint16_t *)bi)[6] = 1; ((uint16_t *)bi)[7] = 32;
+     uint32_t *pbits = lo_alloc(4, 1); uint32_t da[6] = {dc, A32(bi), 0, A32(pbits), 0, 0};
+     uint32_t bmp = (uint32_t)dib(da); uint8_t *bits = P(*pbits); lo_free(pbits); lo_free(bi);
+     if (!bmp || !bits) return DDERR_CANTCREATEDC;
+-    uint32_t sa[2] = {dc, bmp}; sel(sa);
+-    for (int y = 0; y < s->h; y++) for (int x = 0; x < s->w; x++) ((uint32_t *)bits)[y * s->w + x] = to_bgra(s, get_px(s, x, y)) & 0xFFFFFF;
+-    s->dc = dc; s->dcbmp = bmp; s->dcbits = bits;
++#ifdef PE2_GUI32
++    void w64_bitmap_over(void *h, uint8_t *px, int w, int hh, int stride); if (over) w64_bitmap_over(P(bmp), s->px, s->w, s->h, s->pitch);
++#endif
++    uint32_t sa[2] = {dc, bmp}; sel(sa); s->dc = dc; s->dcbmp = bmp; s->dcbits = over ? 0 : bits;
++    if (!over) for (int y = 0; y < s->h; y++) for (int x = 0; x < s->w; x++) ((uint32_t *)bits)[y * s->w + x] = to_bgra(s, get_px(s, x, y)) & 0xFFFFFF;
+     PUTOBJ(a[1], dc); return DD_OK;
+ }
+ NATIVE(ddsimpl, ReleaseDC, 2) {
+     ddsurf *s = S(a[0]); if (!s->dc) return DD_OK;
+-    for (int y = 0; y < s->h; y++) for (int x = 0; x < s->w; x++) {
++    if (s->dcbits) for (int y = 0; y < s->h; y++) for (int x = 0; x < s->w; x++) {
+         uint32_t c = ((uint32_t *)s->dcbits)[y * s->w + x] | 0xFF000000u;
+         if (c != (to_bgra(s, get_px(s, x, y)) | 0xFF000000u)) put_px(s, x, y, from_bgra(s, c));   /* only what GDI changed */
      }
      static pe2_fn ddc, dob; if (!ddc) { ddc = pe2_native_fn("gdi32.dll", "DeleteDC"); dob = pe2_native_fn("gdi32.dll", "DeleteObject"); }
      if (ddc) { uint32_t x = s->dc; ddc(&x); } if (dob) { uint32_t x = s->dcbmp; dob(&x); }
@@ -756,7 +942,7 @@ index b7725ba..5e18a68 100644
      if (s->primary) touched(s);
      return DD_OK;
  }
-@@ -550,6 +583,8 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -550,6 +616,8 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
  NATIVE(ddsimpl, IsLost, 1) { return DD_OK; }
  NATIVE(ddsimpl, Lock, 5) {
      ddsurf *s = S(a[0]); uint8_t *ds = P(a[2]); if (!ds || !s->px) return DDERR_INVALIDPARAMS;
@@ -765,7 +951,7 @@ index b7725ba..5e18a68 100644
      fill_desc(s, ds, VER(a[0]) >= 3); ((uint32_t *)ds)[1] |= 0x800;   /* LPSURFACE */
      rc r; uint8_t *p = s->px;
      if (a[1] && rect_of(s, a[1], &r)) p += r.t * s->pitch + r.l * (s->bpp / 8);
-@@ -570,7 +605,7 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
+@@ -570,7 +638,7 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
      if (s->primary) { g_last_primary = s; for (int i = 1; i < s->chain_n; i++) s->chain[i]->pal = s->pal; touched(s); }
      return DD_OK;
  }
@@ -776,10 +962,10 @@ index b7725ba..5e18a68 100644
  NATIVE(ddsimpl, UpdateOverlayZOrder, 3) { return DDERR_UNSUPPORTED; }
 diff --git a/runtime/ddraw_priv.h b/runtime/ddraw_priv.h
 new file mode 100644
-index 0000000..9173451
+index 0000000..7c8b5b5
 --- /dev/null
 +++ b/runtime/ddraw_priv.h
-@@ -0,0 +1,55 @@
+@@ -0,0 +1,57 @@
 +/* DirectDraw objects shared by runtime/ddraw.m (surfaces, 2D) and runtime/d3d7.m (Direct3D 7 drawing on them). */
 +#pragma once
 +#import <Cocoa/Cocoa.h>
@@ -815,7 +1001,8 @@ index 0000000..9173451
 +    ddobj o; uint32_t hwnd, coop; int mw, mh, mbpp, mode_set;
 +    ddsurf *primary;
 +    /* showing frames */
-+    CALayer *ly; NSView *view; IOSurfaceRef ring[3]; int rw, rh, rcur; uint64_t last_show; int dirty;
++    CALayer *ly; NSView *view; IOSurfaceRef ring[3]; void *ringtex[3]; int rw, rh, rcur;   /* ringtex: id<MTLTexture> over a ring surface (d3d7.m) */
++    uint64_t last_show; int dirty;
 +    dispatch_source_t timer; pthread_mutex_t mu;
 +} dddev;
 +
@@ -834,6 +1021,7 @@ index 0000000..9173451
 +/* d3d7.m */
 +uint32_t d3d7_interface(dddev *d);                    /* IDirect3D7, a reference added */
 +void     d3d7_finish(void);                           /* wait for all drawing: before the CPU touches a target's pixels */
++int      d3d7_copy(ddsurf *s, IOSurfaceRef to, void **tex);   /* have the GPU draw a target into a picture for the screen, as the last thing before d3d7_finish; 0: it cannot */
 +void     d3d7_forget(ddsurf *s);                      /* a surface's pixels are going away */
 diff --git a/runtime/dsound.c b/runtime/dsound.c
 index a098889..2afa6b7 100644
@@ -981,23 +1169,31 @@ index a098889..2afa6b7 100644
  COM(IDirectSoundBuffer8, SetFrequency, 2) { dsbuf *b = B(a[0]); b->freq = a[1] ? a[1] : b->base_freq; return DS_OK; }
 diff --git a/runtime/eqclient.c b/runtime/eqclient.c
 new file mode 100644
-index 0000000..6fab2a6
+index 0000000..147f883
 --- /dev/null
 +++ b/runtime/eqclient.c
-@@ -0,0 +1,26 @@
-+/* What only EverQuest's 2001 client (eqgame.exe, 21 August 2001) needs: its own pointer kept under the Mac's.
+@@ -0,0 +1,120 @@
++/* What only EverQuest's 2001 client (eqgame.exe, 21 August 2001) needs. Addresses are from the decompiled client.
 +
-+   The game keeps its pointer's position and adds DirectInput's motion to it. Shown in a window on the Mac, that pointer
-+   and the real one start apart and drift. So the motion reported is the way from where the game's pointer is to where
-+   the Mac's is, and the two are always in one place. With the right button held (looking around) the motion is the
-+   mouse's own. Addresses are from the decompiled client: 004eb36e reads the mouse. */
++   1. Its own pointer kept under the Mac's. The game keeps its pointer's position and adds DirectInput's motion to it.
++      Shown in a window on the Mac, that pointer and the real one start apart and drift. So the motion reported is the
++      way from where the game's pointer is to where the Mac's is, and the two are always in one place. With the right
++      button held (looking around) the motion is the mouse's own. 004eb36e reads the mouse.
++
++   2. The Mac's resolutions. The client knows five sizes by number: 640x480 (0, also every page outside the world), then
++      800x600, 1024x768, 1280x1024 and 1600x1200, as constants in its code. Those constants are read from pe2_imm[]
++      instead (runtime/imm, pe2mac/lift_a64.py), and modes 1-4 become sizes macOS has for this screen. Everything else
++      in the client asks for the width and height of the moment. */
 +#include "pe2.h"
++#include <CoreGraphics/CoreGraphics.h>
 +
 +static uint32_t rd(uint32_t a) { uint32_t v; memcpy(&v, P(a), 4); return v; }
 +static int client(void) {
 +    static int ok = -1; if (ok >= 0) return ok; ok = 0; if (strcasecmp(pe2_program_exe, "eqgame.exe")) return 0;
 +    uint32_t pe = rd(0x400000 + 0x3c); ok = pe < 0x1000 && rd(0x400000 + pe + 8) == 0x3b82e996u; return ok;
 +}
++
++/* ---------------- the pointer ---------------- */
 +int pe2_eq_mouse(int32_t *dx, int32_t *dy) {
 +#ifdef PE2_GUI32
 +    int w64_mode_pointer(int *x, int *y); int x, y; if (!client() || !w64_mode_pointer(&x, &y)) return 0;
@@ -1011,8 +1207,235 @@ index 0000000..6fab2a6
 +    (void)dx; (void)dy; return 0;
 +#endif
 +}
++
++/* ---------------- the resolutions ---------------- */
++/* for each mode: width, height; where a 640x480 page starts (x, y) and the addresses of the same two as floats; where
++   the frame rate is shown. The client's own values until pe2_eq_start */
++uint32_t pe2_imm[33] = {
++    800, 600, 80, 60, 0x534618, 0x53518c, 0x1d6, 0x167,       1024, 768, 192, 144, 0x535188, 0x535184, 0x246, 0x1bb,
++    1280, 1024, 320, 272, 0x535180, 0x53517c, 0x2c6, 0x23b,   1600, 1200, 480, 360, 0x535178, 0x535174, 0x366, 0x293,
++    0x6e4da8 /* where the player's character is found: the resolution button stops at 1024x768 for one without staff privileges */ };
++static int g_mac;   /* 1: modes 1-4 are the Mac's */
++/* the extra sizes DirectDraw's EnumDisplayModes lists */
++int pe2_eq_mode(int i, int *w, int *h) { if (!g_mac || i < 0 || i > 3) return 0; *w = (int)pe2_imm[i * 8]; *h = (int)pe2_imm[i * 8 + 1]; return 1; }
++
++typedef struct { int w, h; } size2;
++static int ini_get(const char *sec, const char *key, const char *def, char *out, int n) {
++    static pe2_fn f; if (!f) f = pe2_native_fn("kernel32.dll", "GetPrivateProfileStringA"); *out = 0; if (!f) return 0;
++    char *s = lo_strdup(sec), *k = lo_strdup(key), *d = lo_strdup(def), *p = lo_strdup(".\\eqclient.ini"), *o = lo_alloc((uint32_t)n, 1);
++    uint32_t a[6] = {A32(s), A32(k), A32(d), A32(o), (uint32_t)n, A32(p)}; f(a); snprintf(out, (size_t)n, "%s", o);
++    lo_free(s); lo_free(k); lo_free(d); lo_free(p); lo_free(o); return *out != 0;
++}
++static void ini_put(const char *sec, const char *key, int v) {
++    static pe2_fn f; if (!f) f = pe2_native_fn("kernel32.dll", "WritePrivateProfileStringA"); if (!f) return; char b[16]; snprintf(b, sizeof b, "%d", v);
++    char *s = lo_strdup(sec), *k = lo_strdup(key), *d = lo_strdup(b), *p = lo_strdup(".\\eqclient.ini");
++    uint32_t a[4] = {A32(s), A32(k), A32(d), A32(p)}; f(a); lo_free(s); lo_free(k); lo_free(d); lo_free(p);
++}
++static int usable(size2 s) { return s.w > 700 && s.h >= 480 && s.w <= 8192 && s.h <= 8192; }
++/* The screen's own pixels without the strip beside the camera, then three smaller sizes of the same shape, each the one
++   macOS has nearest to a share of that width. On a Retina screen mode 2 is the size macOS itself runs at (half). */
++static int mac_sizes(size2 *o) {
++    CGDirectDisplayID d = CGMainDisplayID(); const void *k[1] = {kCGDisplayShowDuplicateLowResolutionModes}, *v[1] = {kCFBooleanTrue};
++    CFDictionaryRef opt = CFDictionaryCreate(0, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++    CFArrayRef ms = CGDisplayCopyAllDisplayModes(d, opt); CFRelease(opt); if (!ms) return 0;
++    size2 all[256]; int n = 0; size2 nat = {0, 0}, top = {0, 0};
++    for (CFIndex i = 0; i < CFArrayGetCount(ms) && n < 256; i++) {
++        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(ms, i); size2 s = {(int)CGDisplayModeGetWidth(m), (int)CGDisplayModeGetHeight(m)};
++        if (!CGDisplayModeIsUsableForDesktopGUI(m) || !usable(s)) continue; all[n++] = s;
++        if (CGDisplayModeGetIOFlags(m) & 0x02000000 /* kDisplayModeNativeFlag */ && (int)CGDisplayModeGetPixelWidth(m) >= nat.w) { nat.w = (int)CGDisplayModeGetPixelWidth(m); nat.h = (int)CGDisplayModeGetPixelHeight(m) > nat.h ? (int)CGDisplayModeGetPixelHeight(m) : nat.h; }
++    }
++    CFRelease(ms); if (!usable(nat)) { for (int i = 0; i < n; i++) if (all[i].w >= nat.w) nat = all[i]; } if (!usable(nat)) return 0;
++    double notch = 0; extern double w64_notch(void); notch = w64_notch();   /* the share of the screen's height beside the camera */
++    int room = (int)(nat.h * (1 - notch)); top = (size2){nat.w, 0};
++    for (int i = 0; i < n; i++) if (all[i].w == nat.w && all[i].h <= room && all[i].h > top.h) top.h = all[i].h;
++    if (top.h < room * 9 / 10) top.h = room & ~1;
++    static const double hi[3] = {.42, .5, .68}, lo[3] = {.53, .67, .83}; const double *share = nat.w > 2200 ? hi : lo, shape = (double)top.w / top.h;
++    for (int t = 0; t < 3; t++) {
++        double want = share[t] * top.w, best = .07 * top.w; size2 s = {(int)(want / 8 + .5) * 8, 0}; s.h = (int)(s.w / shape / 2 + .5) * 2;
++        for (int i = 0; i < n; i++) { double r = (double)all[i].w / all[i].h / shape, off = all[i].w > want ? all[i].w - want : want - all[i].w; if (r > .985 && r < 1.015 && off < best && all[i].w < top.w && (!t || all[i].w > o[t - 1].w)) { best = off; s = all[i]; } }
++        o[t] = s;
++    }
++    o[3] = top; return 1;
++}
++/* Where the windows of the main screen start at a size that has no layout saved yet: the client's own layout for 1024x768
++   (or the player's, if saved), each window as far from its nearest edge as there. */
++static void layout(const char *sec, size2 s) {
++    static const struct { const char *n; int x, y, w, h; } win[] = {
++        {"PlayerWin", 915, 8, 95, 70}, {"PartyWin", 905, 108, 115, 110}, {"TargetWin", 905, 218, 115, 34}, {"HotButtonWin", 6, 595, 92, 236}, {"SpellsWin", 2, 27, 40, 216},
++        {"ChatWin", 190, 586, 636, 149}, {"AffectWin", 892, 547, 128, 218}, {"MainMenuWin", 900, 550, 110, 200}, {"ItemDataWin", 312, 309, 0, 0}, {"InventoryWin", 262, 30, 0, 0}, {"TrackWin", 140, 10, 0, 0} };
++    char b[64], k[40]; if (ini_get(sec, "PlayerWinX", "", b, sizeof b)) return;
++    for (int i = 0; i < (int)(sizeof win / sizeof *win); i++) {
++        int v[4] = {win[i].x, win[i].y, win[i].w, win[i].h}, had[4];
++        for (int j = 0; j < 4; j++) { snprintf(k, sizeof k, "%s%c", win[i].n, "XYWH"[j]); had[j] = ini_get("Windows1024", k, "", b, sizeof b); if (had[j]) v[j] = atoi(b); }
++        int w = v[2], h = v[3], cx = v[0] + w / 2, cy = v[1] + h / 2;
++        int x = cx < 1024 / 3 ? v[0] : cx > 1024 * 2 / 3 ? s.w - (1024 - v[0]) : v[0] + (s.w - 1024) / 2;
++        int y = cy < 768 / 3 ? v[1] : cy > 768 * 3 / 5 ? s.h - (768 - v[1]) : v[1] + (s.h - 768) / 2;
++        snprintf(k, sizeof k, "%sX", win[i].n); ini_put(sec, k, x < 0 ? 0 : x); snprintf(k, sizeof k, "%sY", win[i].n); ini_put(sec, k, y < 0 ? 0 : y);
++        if (had[2]) { snprintf(k, sizeof k, "%sW", win[i].n); ini_put(sec, k, w); } if (had[3]) { snprintf(k, sizeof k, "%sH", win[i].n); ini_put(sec, k, h); }
++    }
++}
++/* before the client's first instruction */
++void pe2_eq_start(void) {
++    if (!client()) return; char b[200]; size2 s[4];
++    /* eqclient.ini, [Defaults]: MacResolutions=FALSE keeps the 2001 sizes; MacResolutions=1280x800,1512x945,... names them */
++    if (ini_get("Defaults", "MacResolutions", "", b, sizeof b) && (b[0] == 'F' || b[0] == 'f' || !strcmp(b, "0"))) return;
++    if (sscanf(b, "%dx%d,%dx%d,%dx%d,%dx%d", &s[0].w, &s[0].h, &s[1].w, &s[1].h, &s[2].w, &s[2].h, &s[3].w, &s[3].h) != 8 && !mac_sizes(s)) return;
++    for (int i = 0; i < 4; i++) { if (!usable(s[i]) || (i && s[i].w <= s[i - 1].w)) { fprintf(stderr, "eq: resolution %dx%d is not usable: the client keeps its own\n", s[i].w, s[i].h); return; } }
++    float *f = lo_alloc(32, 1);
++    /* text in the client, each with room for 11 characters: what Options shows, and the section a layout is saved in */
++    static const uint32_t label[4] = {0x559d7c, 0x559d70, 0x559d64, 0x559d58}, section[4] = {0x55a7d8, 0x55a7cc, 0x55a7c0, 0x55a7b4};
++    for (int i = 0; i < 4; i++) {
++        uint32_t *e = pe2_imm + i * 8; int x = (s[i].w - 640) / 2, y = (s[i].h - 480) / 2; f[i * 2] = (float)x; f[i * 2 + 1] = (float)y;
++        e[0] = (uint32_t)s[i].w; e[1] = (uint32_t)s[i].h; e[2] = (uint32_t)x; e[3] = (uint32_t)y; e[4] = A32(f + i * 2); e[5] = A32(f + i * 2 + 1); e[6] = (uint32_t)x + 390; e[7] = (uint32_t)y + 299;
++        char t[12]; snprintf(t, sizeof t, "%d x %d", s[i].w, s[i].h); memcpy(P(label[i]), t, 12); snprintf(t, sizeof t, "UI%dx%d", s[i].w, s[i].h); memcpy(P(section[i]), t, 12); layout(t, s[i]);
++    }
++    /* every character may have all sizes: that one check is shown a stand-in that has the privilege (004197b2: byte 0xae0, bit 1) */
++    uint8_t *who = lo_alloc(0xae4, 1); who[0xae0] = 2; uint32_t *at = lo_alloc(4, 1); *at = A32(who); pe2_imm[32] = A32(at);
++    g_mac = 1; fprintf(stderr, "eq: resolutions 640x480 %dx%d %dx%d %dx%d %dx%d\n", s[0].w, s[0].h, s[1].w, s[1].h, s[2].w, s[2].h, s[3].w, s[3].h);
++}
+diff --git a/runtime/imm/3b6211f3.txt b/runtime/imm/3b6211f3.txt
+new file mode 100644
+index 0000000..faecb5d
+--- /dev/null
++++ b/runtime/imm/3b6211f3.txt
+@@ -0,0 +1,19 @@
++# eqgfx_dx7.dll: constants of its code that are a screen size, read from pe2_imm[] (runtime/eqclient.c) instead.
++# address  constant  entry (w h: size of mode 1-4; x y: where a 640x480 page starts, p q: address of the same as a float;
++# a b: where the frame rate is shown)
++1004abe0 0x640 w4
++1004abe5 0x4b0 h4
++1004abec 0x500 w3
++1004abf1 0x400 h3
++1004abf8 0x400 w2
++1004abfd 0x300 h2
++1004ac04 0x320 w1
++1004ac09 0x258 h1
++1004acb9 0x640 w4
++1004acbe 0x4b0 h4
++1004acc5 0x500 w3
++1004acca 0x400 h3
++1004acd1 0x400 w2
++1004acd6 0x300 h2
++1004acdd 0x320 w1
++1004ace2 0x258 h1
+diff --git a/runtime/imm/3b82e996.txt b/runtime/imm/3b82e996.txt
+new file mode 100644
+index 0000000..564af69
+--- /dev/null
++++ b/runtime/imm/3b82e996.txt
+@@ -0,0 +1,110 @@
++# eqgame.exe, 21 August 2001: constants of its code that are a screen size, read from pe2_imm[] (runtime/eqclient.c) instead.
++# address  constant  entry (w h: size of mode 1-4; x y: where a 640x480 page starts, p q: address of the same as a float;
++# a b: where the frame rate is shown; s1: whose privileges the resolution button asks for)
++004062b1 0x50 x1
++004062bd 0x3c y1
++004062cd 0x50 x1
++004062dd 0x3c y1
++004062f7 0xc0 x2
++00406306 0x90 y2
++00406320 0x140 x3
++0040632f 0x110 y3
++00406349 0x1e0 x4
++00406358 0x168 y4
++0040b4d2 0x50 x1
++0040b4d5 0x3c y1
++0040b4dd 0xc0 x2
++0040b4e3 0x90 y2
++0040b4ee 0x140 x3
++0040b4f4 0x110 y3
++0040b4ff 0x1e0 x4
++0040b505 0x168 y4
++0040bfaf 0x534618 p1
++0040bfbb 0x53518c q1
++0040bfcb 0x535188 p2
++0040bfd7 0x535184 q2
++0040bfe8 0x535180 p3
++0040bff4 0x53517c q3
++0040c005 0x535178 p4
++0040c011 0x535174 q4
++0040ca69 0x293 b4
++0040ca6e 0x366 a4
++0040ca7f 0x23b b3
++0040ca84 0x2c6 a3
++0040ca95 0x1bb b2
++0040ca9a 0x246 a2
++0040caab 0x167 b1
++0040cab0 0x1d6 a1
++0040eafb 0x640 w4
++0040eb05 0x4b0 h4
++0040eb0f 0x640 w4
++0040eb18 0x4b0 h4
++0040eb7d 0x500 w3
++0040eb87 0x400 h3
++0040eb91 0x500 w3
++0040eb9a 0x400 h3
++0040ebfe 0x400 w2
++0040ec08 0x300 h2
++0040ec12 0x400 w2
++0040ec1b 0x300 h2
++0040ec7c 0x320 w1
++0040ec86 0x258 h1
++0040ec90 0x320 w1
++0040ec99 0x258 h1
++0040ed79 0x640 w4
++0040ed83 0x4b0 h4
++0040ed8d 0x640 w4
++0040ed96 0x4b0 h4
++0040ee1b 0x500 w3
++0040ee25 0x400 h3
++0040ee2f 0x500 w3
++0040ee38 0x400 h3
++0040eebc 0x400 w2
++0040eec6 0x300 h2
++0040eed0 0x400 w2
++0040eed9 0x300 h2
++0040ef5a 0x320 w1
++0040ef64 0x258 h1
++0040ef6e 0x320 w1
++0040ef77 0x258 h1
++0040f091 0x640 w4
++0040f09b 0x4b0 h4
++0040f122 0x500 w3
++0040f12c 0x400 h3
++0040f1b2 0x400 w2
++0040f1bc 0x300 h2
++0040f23f 0x320 w1
++0040f249 0x258 h1
++00457d1c 0x320 w1
++00457d2a 0x400 w2
++00457d38 0x500 w3
++00457d46 0x640 w4
++00463ee7 0x320 w1
++00463ef3 0x400 w2
++00463eff 0x500 w3
++00463f08 0x640 w4
++0046ebd2 0x320 w1
++0046ebe7 0x400 w2
++0046ebfc 0x500 w3
++0046ec11 0x640 w4
++0048b1ff 0x320 w1
++0048b20b 0x400 w2
++0048b217 0x500 w3
++0048b220 0x640 w4
++0048b641 0x320 w1
++0048b685 0x400 w2
++0048b693 0x500 w3
++0048b6a1 0x640 w4
++0048d3db 0x534618 p1
++0048d3e7 0x53518c q1
++0048d3f7 0x535188 p2
++0048d403 0x535184 q2
++0048d414 0x535180 p3
++0048d420 0x53517c q3
++0048d431 0x535178 p4
++0048d43d 0x535174 q4
++004d7e0b 0x320 w1
++004d7e16 0x400 w2
++004d7e22 0x500 w3
++004d7e31 0x640 w4
++0045d9af 0x6e4da8 s1
 diff --git a/runtime/k32_core.c b/runtime/k32_core.c
-index 7c6d62f..ac4ca47 100644
+index 7c6d62f..15962ab 100644
 --- a/runtime/k32_core.c
 +++ b/runtime/k32_core.c
 @@ -86,7 +86,7 @@ NATIVE(kernel32, VirtualFree, 3) {
@@ -1024,7 +1447,44 @@ index 7c6d62f..ac4ca47 100644
      return 1;
  }
  /* A program that hooks another module patches its machine code: make 4 bytes writable, write a jump, restore the
-@@ -509,6 +509,16 @@ NATIVE(kernel32, SwitchToThread, 0) { sched_yield(); return 1; }
+@@ -400,6 +400,9 @@ static wobj *thread_obj(uint32_t h) {
+ static int real_suspend(void) {
+     static int on; if (on) return 1;
+     static const char *const rt[] = {"mono-2.0-bdwgc.dll", "mono-2.0-sgen.dll", "mono.dll"};
++    /* asked again only when a library has been loaded since: Miles' music timer suspends a thread hundreds of times a
++       second, and each look went through every Windows function's name */
++    static uint32_t seen; uint32_t pe2_modules_seen(void); uint32_t n = pe2_modules_seen() + 1; if (n == seen) return 0; seen = n;
+     for (int i = 0; i < 3; i++) if (pe2_module_by_name(rt[i])) return on = 1;
+     return 0;
+ }
+@@ -476,7 +479,16 @@ NATIVE(kernel32, GetCurrentThreadId, 0) { return *teb32(TEB_TID); }
+ NATIVE(kernel32, GetThreadId, 1) { if (a[0] == 0xfffffffeu) return *teb32(TEB_TID); wobj *o = h_get(a[0], H_THREAD); return o && o->teb ? ((uint32_t *)o->teb)[TEB_TID / 4] : 0; }
+ NATIVE(kernel32, GetCurrentProcess, 0) { return 0xffffffff; }
+ NATIVE(kernel32, GetCurrentProcessId, 0) { return (uint32_t)getpid(); }
+-NATIVE(kernel32, Sleep, 1) { if (a[0] == 0) sched_yield(); else usleep(a[0] * 1000); return 0; }
++/* Sleep(0) gives way to a thread that is waiting to run. A thread that does nothing else (EverQuest's sound listener
++   looks at a flag and calls Sleep(0), for ever) kept one processor fully busy: when it has come straight back 50 times
++   in a row it is only waiting, and is given a millisecond. One that works between its calls is never slowed. */
++static void give_way(void) {
++    static __thread uint64_t last; static __thread int idle; uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++    if (t - last < 10000) idle++; else idle = 0;
++    if (idle >= 50) { usleep(1000); idle = 49; } else sched_yield();
++    last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++}
++NATIVE(kernel32, Sleep, 1) { if (a[0] == 0) give_way(); else usleep(a[0] * 1000); return 0; }
+ /* APCs: a routine queued for this thread (ReadFileEx/WriteFileEx completions, QueueUserAPC on itself) runs when the
+    thread next waits alertably, as on Windows. TrackMania Nations Forever reads its packs with ReadFileEx and waits in
+    SleepEx; without these its completion never came and it logged "ReadAll failed" forever. */
+@@ -497,7 +509,7 @@ int pe2_apc_run(void) {          /* runs every queued routine; 1 when any ran (t
+ }
+ NATIVE(kernel32, SleepEx, 2) {
+     if (a[1] && pe2_apc_run()) return 0xc0;
+-    if (a[0] == 0) sched_yield(); else if (a[0] != 0xffffffffu || !a[1]) usleep(a[0] == 0xffffffffu ? 1000000 : a[0] * 1000);
++    if (a[0] == 0) give_way(); else if (a[0] != 0xffffffffu || !a[1]) usleep(a[0] == 0xffffffffu ? 1000000 : a[0] * 1000);
+     else while (!pe2_apc_run()) usleep(1000);   /* INFINITE and alertable: until a routine runs */
+     return a[1] && pe2_apc_run() ? 0xc0 : 0;
+ }
+@@ -509,6 +521,16 @@ NATIVE(kernel32, SwitchToThread, 0) { sched_yield(); return 1; }
  NATIVE(kernel32, DuplicateHandle, 7) {
      uint32_t src = a[1];
      if (src == 0xfffffffe) { wobj *o = calloc(1, sizeof *o); o->teb = pe2_teb; o->ts = pe2_ts_self(); o->exitcode = 259; src = h_new(H_THREAD, o); }
@@ -1058,7 +1518,7 @@ index 0facfb3..2b9f8c3 100644
      if (!g_std[i]) { fobj *f = calloc(1, sizeof *f); f->fd = i; g_std[i] = h_new(H_FILE, f); }
      return g_std[i];
 diff --git a/runtime/loader.c b/runtime/loader.c
-index 62c70f2..da265da 100644
+index 62c70f2..5a48b0b 100644
 --- a/runtime/loader.c
 +++ b/runtime/loader.c
 @@ -742,6 +742,12 @@ fixres pe2_fix_target(uint32_t orig, uint64_t from) {
@@ -1074,6 +1534,22 @@ index 62c70f2..da265da 100644
      uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig), ecx = 0, self = 0;
      uint32_t a2[16];
      if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }
+@@ -938,6 +944,7 @@ void pe2_run(const char *exe) {
+     pe2_exe_base = r->desc->base;                   /* GetModuleHandle(NULL) is used while DLLs initialize */
+     uint32_t base = load_module(exe);
+     module *m = mod_by_base(base);
++    void pe2_eq_start(void); pe2_eq_start();        /* runtime/eqclient.c */
+     int g = pe2_guest_enter();
+     uint64_t rc = pe2_call_game(code_at(base + m->entry_rva), 0, 0, rd32(pe2_teb + TEB_STACKTOP) - 64,
+                                 0, (uint64_t)(uintptr_t)pe2_teb);
+@@ -949,6 +956,7 @@ void pe2_run(const char *exe) {
+ /* the program's own module list (EnumProcessModules, GetModuleInformation): MinGW's libunwind finds each module's
+    unwind tables through it, and with none listed every C++ exception went uncaught (Luanti: "terminating due to
+    uncaught exception" on its first, normally caught, throw) */
++uint32_t pe2_modules_seen(void) { return g_nmods; }   /* grows with every library loaded for the first time */
+ uint32_t pe2_module_bases(uint32_t *out, uint32_t max) {
+     uint32_t n = 0; for (uint32_t i = 0; i < g_nmods; i++) if (g_mods[i].refs || !g_mods[i].is_dll) { if (n < max) out[n] = g_mods[i].base; n++; }
+     return n;
 diff --git a/runtime/lowheap.c b/runtime/lowheap.c
 index 114e219..c9da264 100644
 --- a/runtime/lowheap.c
@@ -1332,10 +1808,20 @@ index 18a9ef3..d0ef6a5 100644
      if (f >= 0) { g_dcpal[f].dc = a[0]; g_dcpal[f].pal = a[1]; }
      return def;
 diff --git a/tools/build.py b/tools/build.py
-index bbc288f..bd1ad50 100644
+index bbc288f..d61bdb0 100644
 --- a/tools/build.py
 +++ b/tools/build.py
-@@ -349,14 +349,23 @@ def main():
+@@ -47,7 +47,8 @@ def one_a64(job):
+     o, d = out + '.a64.o', out + '.a64'
+     lf = os.path.join(HERE, 'pe2mac', 'lift_a64.py')
+     newest = max(os.path.getmtime(lf), os.path.getmtime(os.path.join(HERE, 'pe2mac', 'rewrite.py')),
+-                 os.path.getmtime(os.path.join(HERE, 'runtime', 'arm64', 'x86cpu.h')), os.path.getmtime(path))
++                 os.path.getmtime(os.path.join(HERE, 'runtime', 'arm64', 'x86cpu.h')), os.path.getmtime(path),
++                 *(os.path.getmtime(os.path.join(HERE, 'runtime', 'imm', f)) for f in os.listdir(os.path.join(HERE, 'runtime', 'imm'))))
+     if os.path.exists(o) and os.path.exists(d + '.base') and open(d + '.base').read() == hex(base) + ORDER and os.path.getmtime(o) > newest:
+         return f'{os.path.basename(path)}: up to date (arm64)'
+     if os.path.exists(o): os.remove(o)          # a stale object from an older lift must not be linked
+@@ -349,14 +350,23 @@ def main():
          for o in outs: os.remove(o)
      print('@P compile 1.0', flush=True); print('linked ' + exe_out + (f' ({" + ".join(archs)})' if arch != 'x86_64' else ''))
  
@@ -1360,7 +1846,7 @@ index bbc288f..bd1ad50 100644
          for k, f in enumerate(srcs):
              if os.path.basename(f) in ('gui32.m', 'gui32_font.m', 'gui32_more.m', 'gui32_wapi.m', 'w32glue.m'):
                  o = os.path.join(outdir, 'a64inv_' + os.path.basename(f))
-@@ -364,7 +373,7 @@ def link(arch, gui, plugin, rt, outdir, exe_out, srcs, objs):
+@@ -364,7 +374,7 @@ def link(arch, gui, plugin, rt, outdir, exe_out, srcs, objs):
                  if r.returncode: return r
                  print(r.stdout.strip().splitlines()[0] if r.stdout.strip() else f'{f}: no invokers')
                  srcs[k] = o
@@ -1370,10 +1856,19 @@ index bbc288f..bd1ad50 100644
                 '-framework', 'Cocoa', '-framework', 'Metal', '-framework', 'QuartzCore', '-framework', 'IOSurface', '-framework', 'OpenGL', '-framework', 'CoreGraphics', '-framework', 'CoreText', '-framework', 'ImageIO', '-framework', 'CoreServices', '-framework', 'AudioToolbox', '-framework', 'CoreAudio', '-framework', 'Security']
          return subprocess.run(cmd, capture_output=True, text=True)
 diff --git a/w64/draw.h b/w64/draw.h
-index 5ab5d70..380ec7a 100644
+index 5ab5d70..7f5553a 100644
 --- a/w64/draw.h
 +++ b/w64/draw.h
-@@ -96,23 +96,30 @@ G(DPtoLP, int, gdc *d, int32_t *p, int n) { for (int i = 0; i < n; i++) { p[2*i]
+@@ -72,6 +72,8 @@ G(CreateBitmapIndirect, void *, const uint8_t *b) { int32_t v[4]; memcpy(v, b, 1
+ G(CreateDiscardableBitmap, void *, gdc *d, int w, int h) { return bmp(w, -h, 32); }
+ static uint32_t palat(const uint8_t *bi) { uint32_t sz; memcpy(&sz, bi, 4); uint32_t comp; memcpy(&comp, bi + 16, 4); return sz + (comp == 3 && sz == 40 ? 12 : 0); }
+ static void palget(gobj *b, const uint8_t *bi, uint32_t u) { uint32_t used; memcpy(&used, bi + 32, 4); int n = 1 << b->bpp; if (used && (int)used < n) n = used; if (u == 0) memcpy(b->pal, bi + palat(bi), 4u * n); }
++/* make a bitmap an opening onto pixels that are somewhere else (a DirectDraw surface's); they are not freed with it */
++void w64_bitmap_over(void *h, uint8_t *px, int w, int hh, int stride) { gobj *b = h; if (!OK(b) || b->kind != 1) return; if (b->own) free(b->bits); b->own = 0; b->bits = px; b->w = w; b->h = -hh; b->stride = stride; b->bpp = 32; }
+ G(CreateDIBSection, void *, void *d, const uint8_t *bi, uint32_t u, void **bits, void *s, uint32_t o) { int32_t w, h; uint16_t bp; memcpy(&w, bi + 4, 4); memcpy(&h, bi + 8, 4); memcpy(&bp, bi + 14, 2); gobj *b = bmp(w, h, bp); if (bp <= 8) palget(b, bi, u); if (bits) *bits = b->bits; return b; }
+ G(SelectObject, void *, gdc *d, gobj *o) { if (!OK(d) || d->kind != 9 || !OK(o)) return 0; gobj *p = 0; switch (o->kind) { case 1: p = d->bmp; d->bmp = o; return p ? p : w64_stock(15); case 4: p = d->font; d->font = o; return p ? p : w64_stock(13); case 2: p = d->br; d->br = o; return p; case 5: p = d->pen; d->pen = o; return p; case 6: w64_rg_free(d->clip); d->clip = w64_rg_op(o, 0, 5); for (int i = 0; i < d->clip->nr; i++) { d->clip->rr[4*i] += d->ox; d->clip->rr[4*i+2] += d->ox; d->clip->rr[4*i+1] += d->oy; d->clip->rr[4*i+3] += d->oy; } reff(d); return (void *)2; } return w64_stock(15); }
+ G(SelectClipRgn, int, gdc *d, gobj *o) { if (!OK(d)) return 0; if (o) { w_gdi32_SelectObject(d, o); return rkind(o); } w64_rg_free(d->clip); d->clip = 0; reff(d); return 2; }
+@@ -96,23 +98,30 @@ G(DPtoLP, int, gdc *d, int32_t *p, int n) { for (int i = 0; i < n; i++) { p[2*i]
  G(LPtoDP, int, gdc *d, int32_t *p, int n) { for (int i = 0; i < n; i++) { p[2*i] -= d->wx - d->vx; p[2*i+1] -= d->wy - d->vy; } return 1; }
  G(SetBrushOrgEx, int, gdc *d, int x, int y, int32_t *o) { if (o) o[0] = o[1] = 0; return 1; }
  G(GetDeviceCaps, int, void *d, int i) { return i == 88 || i == 90 ? 96 : i == 12 ? 32 : i == 14 ? 1 : i == 24 ? -1 : i == 38 ? 0x7e99 : i == 116 ? 60 : i == 8 || i == 118 ? (int)w64_screen().width : i == 10 || i == 117 ? (int)w64_screen().height : i == 4 ? 500 : i == 6 ? 300 : 0; }
@@ -1410,7 +1905,7 @@ index 5ab5d70..380ec7a 100644
  /* ---- pixels */
  static uint32_t pix(const gobj *b, int x, int y) { if (x < 0 || y < 0 || x >= b->w || y >= abs(b->h)) return 0; const uint8_t *r = b->bits + (size_t)b->stride * (b->h > 0 ? b->h - 1 - y : y); switch (b->bpp) { case 8: return b->pal[r[x]] & 0xffffff; case 4: return b->pal[r[x >> 1] >> (x & 1 ? 0 : 4) & 15] & 0xffffff; case 16: { uint16_t v = ((uint16_t *)r)[x]; return (v >> 10 & 31) << 19 | (v >> 5 & 31) << 11 | (v & 31) << 3; } case 24: return r[3*x] | r[3*x+1] << 8 | r[3*x+2] << 16; case 32: return ((uint32_t *)r)[x]; case 1: return b->pal[r[x >> 3] >> (7 - (x & 7)) & 1] & 0xffffff; } return 0; }
  static void setpix(gobj *b, int x, int y, uint32_t v) { uint8_t *r = b->bits + (size_t)b->stride * (b->h > 0 ? b->h - 1 - y : y); switch (b->bpp) { case 32: ((uint32_t *)r)[x] = v; break; case 24: r[3*x] = v; r[3*x+1] = v >> 8; r[3*x+2] = v >> 16; break; case 16: ((uint16_t *)r)[x] = (v >> 19 & 31) << 10 | (v >> 11 & 31) << 5 | (v >> 3 & 31); break; case 1: if ((v & 0xffffff) == (b->pal[1] & 0xffffff)) r[x >> 3] |= 0x80 >> (x & 7); else r[x >> 3] &= ~(0x80 >> (x & 7)); break; case 8: { int best = 0, bd = 1 << 30; for (int i = 0; i < 256; i++) { uint32_t p = b->pal[i]; int dr = (int)(p >> 16 & 255) - (int)(v >> 16 & 255), dg = (int)(p >> 8 & 255) - (int)(v >> 8 & 255), db = (int)(p & 255) - (int)(v & 255), q = dr*dr + dg*dg + db*db; if (q < bd) { bd = q; best = i; } } r[x] = best; break; } } }
-@@ -148,7 +155,7 @@ G(GetDIBits, int, void *d, gobj *b, uint32_t s, uint32_t n, uint8_t *p, uint8_t
+@@ -148,7 +157,7 @@ G(GetDIBits, int, void *d, gobj *b, uint32_t s, uint32_t n, uint8_t *p, uint8_t
  G(GetBitmapBits, int, gobj *b, int n, void *p) { int k = b->stride * abs(b->h); if (n < k) k = n; memcpy(p, b->bits, k); return k; }
  G(SetBitmapBits, uint32_t, gobj *b, uint32_t n, const void *p) { uint32_t k = b->stride * abs(b->h); if (n < k) k = n; memcpy(b->bits, p, k); return k; }
  G(GetPixel, uint32_t, gdc *d, int x, int y) { tgt t; if (!src(d, &t)) return ~0u; x += DX(d); y += DY(d); if (x < 0 || y < 0 || x >= t.real->w || y >= abs(t.real->h)) return ~0u; return bgr(pix(t.real, x, y)); }
@@ -1419,7 +1914,7 @@ index 5ab5d70..380ec7a 100644
  G(SetPixelV, int, gdc *d, int x, int y, uint32_t c) { w_gdi32_SetPixel(d, x, y, c); return 1; }
  static uint32_t over(uint32_t s, uint32_t d, uint32_t a) { uint32_t o = 0; for (int k = 0; k < 24; k += 8) { uint32_t v = (s >> k & 255) + ((d >> k & 255) * (255 - a) + 127) / 255; if (v > 255) v = 255; o |= v << k; } return o | (a + ((d >> 24) * (255 - a) + 127) / 255) << 24; }
  static int ablend(gdc *d, int x, int y, int w, int h, gdc *s, int sx, int sy, int sw, int sh, uint32_t bf) { tgt t, q; if (!tg(d, &t) || !src(s, &q) || w <= 0 || h <= 0) return 0; uint32_t ca = bf >> 16 & 255, pa = bf >> 24 & 1; x += DX(d); y += DY(d); sx += DX(s); sy += DY(s); PIECES(d, t, x, y, x + w, y + h) for (int Y = cy0; Y < cy1; Y++) for (int X = cx0; X < cx1; X++) { uint32_t v = pix(q.real, sx + (int)((int64_t)(X - x) * sw / w), sy + (int)((int64_t)(Y - y) * sh / h)), a = pa ? v >> 24 : 255, o = 0; for (int k = 0; k < 24; k += 8) o |= ((v >> k & 255) * ca / 255) << k; setpix(t.real, X, Y, over(o, pix(t.real, X, Y), a * ca / 255)); } } return 1; }
-@@ -202,7 +209,8 @@ G(Rectangle, int, gdc *d, int a, int b, int c, int e) { if (!OK(d)) return 0; w6
+@@ -202,7 +211,8 @@ G(Rectangle, int, gdc *d, int a, int b, int c, int e) { if (!OK(d)) return 0; w6
  static int text(gdc *d, int x, int y, uint32_t fl, const int32_t *rc, const uint16_t *s, int n, const int32_t *dx) { if (!OK(d)) return 0; gobj *f = cur(d); tgt t; gobj bb = {2}; bb.color = d->bk; if ((fl & 2) && rc) w64_rop_fill(d, rc[0], rc[1], rc[2] - rc[0], rc[3] - rc[1], &bb, 0xf00021); if (n <= 0 || !s) return 1;
      CGGlyph *g = malloc(n * 2); CGPoint *pt = malloc(n * sizeof *pt); if (fl & 0x10) memcpy(g, s, n * 2); else glyphs(f, s, n, g); int tw = 0; for (int i = 0; i < n; i++) tw += dx ? dx[fl & 0x2000 ? 2 * i : i] : adv(f, g[i]); if (d->align & 1) { x = d->x; y = d->y; if (!(d->align & 6)) d->x += tw; } if ((d->align & 6) == 6) x -= tw / 2; else if (d->align & 2) x -= tw; int base = (d->align & 24) == 24 ? y : d->align & 8 ? y - f->desc : y + f->asc;
      if (d->bkmode == 2 && !(fl & 2)) w64_rop_fill(d, x, base - f->asc, tw, f->asc + f->desc, &bb, 0xf00021);
@@ -1430,10 +1925,10 @@ index 5ab5d70..380ec7a 100644
          /* CTFontDrawGlyphs places by the text matrix: positions are given in its flipped space */ for (int i = 0; i < k; i++) pt[i].y = -pt[i].y; if (k) CTFontDrawGlyphs(f->ct, gg, pt, k, c); free(gg); if (f->under) { CGContextFillRect(c, CGRectMake(x, base + 1, tw, 1)); } CGContextRelease(c); }
          else if (t.real->bpp == 1) { uint8_t *a = calloc((size_t)t.real->w * abs(t.real->h), 1); CGContextRef m = CGBitmapContextCreate(a, t.real->w, abs(t.real->h), 8, t.real->w, 0, kCGImageAlphaOnly); for (int i = 0; i < n; i++) { pt[i] = CGPointMake(x + DX(d), abs(t.real->h) - base - DY(d)); x += dx ? dx[i] : adv(f, g[i]); } CTFontDrawGlyphs(f->ct, g, pt, n, m); for (int Y = 0; Y < abs(t.real->h); Y++) for (int X = 0; X < t.real->w; X++) if (a[(size_t)Y * t.real->w + X] > 127) setpix(t.real, X, Y, bgr(d->text) ? 0xffffff : 0); CGContextRelease(m); free(a); } }
 diff --git a/w64/font.m b/w64/font.m
-index 3afc4f5..8af0432 100644
+index 3afc4f5..8a8a7cb 100644
 --- a/w64/font.m
 +++ b/w64/font.m
-@@ -39,10 +39,76 @@
+@@ -39,10 +39,83 @@
  extern int w64_plugin_mode;
  G(AddFontResourceExW, int, const uint16_t *f, uint32_t fl, void *r) { (void)fl; (void)r; if (!f || !w64_plugin_mode) return 0; char w[1024], h[2048]; int i = 0; for (; f[i] && i < 1023; i++) w[i] = f[i] < 128 ? (char)f[i] : '_'; w[i] = 0; return font_path(w, h, sizeof h) && add_font_file(h); }
  G(AddFontResourceW, int, const uint16_t *f) { return w_gdi32_AddFontResourceExW(f, 0, NULL); }
@@ -1473,12 +1968,19 @@ index 3afc4f5..8af0432 100644
 +    if (!o->ftf) return -1; if (!o->fadv) { int16_t *t = malloc(65536 * 2); for (int i = 0; i < 65536; i++) t[i] = -1; o->fadv = t; }
 +    if (o->fadv[g] < 0) { pthread_mutex_lock(&g_ftm); FT_GlyphSlot s = ft_glyph(o, g, 0); o->fadv[g] = s ? (int16_t)(s->advance.x >> 6) : (int16_t)lround(CTFontGetAdvancesForGlyphs(o->ct, kCTFontOrientationHorizontal, &g, NULL, 1)); pthread_mutex_unlock(&g_ftm); } return o->fadv[g];
 +}
++/* a glyph's black and white picture, kept once made: a game draws the same lines of text every frame, and shaping a
++   letter by the font's own program takes far longer than drawing it */
++typedef struct { int left, top, w, rows, pitch; uint8_t b[]; } ftg;
++static const ftg *ft_pic(gobj *o, CGGlyph g) {   /* called with g_ftm held */
++    if (!o->fgl && !(o->fgl = calloc(65536, sizeof *o->fgl))) return 0; if (o->fgl[g]) return o->fgl[g];
++    FT_GlyphSlot s = ft_glyph(o, g, 1); if (!s) return 0; int p = abs(s->bitmap.pitch), n = (int)s->bitmap.rows * p; ftg *r = calloc(1, sizeof *r + (size_t)n); if (!r) return 0;
++    r->left = s->bitmap_left; r->top = s->bitmap_top; r->w = (int)s->bitmap.width; r->rows = (int)s->bitmap.rows; r->pitch = p; if (n) memcpy(r->b, s->bitmap.buffer, (size_t)n); return o->fgl[g] = r;
++}
 +/* one glyph in the text colour: its runs of pixels, through the same fill that clips everything else */
 +static void ft_draw(gdc *d, gobj *o, CGGlyph g, int x, int base, const int32_t *clip) {
-+    pthread_mutex_lock(&g_ftm); FT_GlyphSlot s = ft_glyph(o, g, 1); gobj ink = {2}; ink.color = d->text;
-+    if (s) for (int j = 0; j < (int)s->bitmap.rows; j++) { const uint8_t *r = s->bitmap.buffer + j * s->bitmap.pitch; int y = base - s->bitmap_top + j; if (clip && (y < clip[1] || y >= clip[3])) continue;
-+        for (int i = 0, w = (int)s->bitmap.width; i < w; i++) if (r[i >> 3] & (0x80 >> (i & 7))) { int e = i + 1; while (e < w && r[e >> 3] & (0x80 >> (e & 7))) e++; int a = x + s->bitmap_left + i, b = x + s->bitmap_left + e; if (clip) { if (a < clip[0]) a = clip[0]; if (b > clip[2]) b = clip[2]; } if (b > a) w64_rop_fill(d, a, y, b - a, 1, &ink, 0xf00021); i = e; } }
-+    pthread_mutex_unlock(&g_ftm);
++    pthread_mutex_lock(&g_ftm); const ftg *s = ft_pic(o, g); pthread_mutex_unlock(&g_ftm); gobj ink = {2}; ink.color = d->text;
++    if (s) for (int j = 0; j < s->rows; j++) { const uint8_t *r = s->b + j * s->pitch; int y = base - s->top + j; if (clip && (y < clip[1] || y >= clip[3])) continue;
++        for (int i = 0, w = s->w; i < w; i++) if (r[i >> 3] & (0x80 >> (i & 7))) { int e = i + 1; while (e < w && r[e >> 3] & (0x80 >> (e & 7))) e++; int a = x + s->left + i, b = x + s->left + e; if (clip) { if (a < clip[0]) a = clip[0]; if (b > clip[2]) b = clip[2]; } if (b > a) w64_rop_fill(d, a, y, b - a, 1, &ink, 0xf00021); i = e; } }
 +}
 +#else
 +static int ft_adv(gobj *o, CGGlyph g) { (void)o; (void)g; return -1; }
@@ -1514,7 +2016,7 @@ index 3afc4f5..8af0432 100644
  static void logfont(const gobj *o, uint8_t *l) { memset(l, 0, 92); int32_t v[5] = {o->height ? o->height : -12, 0, 0, 0, o->weight}; memcpy(l, v, 20); l[20] = o->italic; l[27] = CTFontGetSymbolicTraits(o->ct) & kCTFontTraitMonoSpace ? 0x31 : 0x22; memcpy(l + 28, o->face, 62); }
  static void tm(const gobj *o, uint8_t *t) { int32_t v[11] = {o->asc + o->desc, o->asc, o->desc, o->asc + o->desc - o->em > 0 ? o->asc + o->desc - o->em : 0, o->lead, o->em * 0.5, CTFontGetBoundingBox(o->ct).size.width, o->weight, 0, 96, 96}; UniChar x = 'x'; CGGlyph g; if (CTFontGetGlyphsForCharacters(o->ct, &x, &g, 1)) v[5] = lround(CTFontGetAdvancesForGlyphs(o->ct, kCTFontOrientationHorizontal, &g, NULL, 1)); memset(t, 0, 60); memcpy(t, v, 44); uint16_t c[4] = {32, 0xfffc, 31, 32}; memcpy(t + 44, c, 8); t[52] = o->italic; t[55] = (CTFontGetSymbolicTraits(o->ct) & kCTFontTraitMonoSpace ? 0 : 1) | 2 | 4 | 0x20; }
  G(GetTextMetricsW, int, gdc *d, uint8_t *t) { tm(cur(d), t); return 1; }
-@@ -54,13 +120,17 @@
+@@ -54,13 +127,17 @@
  G(EnumFontFamiliesExW, int, gdc *d, const uint8_t *lf, WINAPI64 int (*cb)(const uint8_t *, const uint8_t *, uint32_t, int64_t), int64_t lp, uint32_t fl) { @autoreleasepool { const uint16_t *want = (const uint16_t *)(lf + 28); NSArray *all = want[0] ? @[u16s(want, -1)] : [(NSArray *)CTFontManagerCopyAvailableFontFamilyNames() autorelease]; int r = 1;
      for (NSString *fam in all) { if ([fam hasPrefix:@"."]) continue; if (want[0] && ![[NSFontManager sharedFontManager] availableMembersOfFontFamily:face(fam)].count) continue; uint16_t fc[32] = {0}; NSUInteger k = fam.length > 31 ? 31 : fam.length; [fam getCharacters:fc range:NSMakeRange(0, k)]; for (int bold = 0; bold < (want[0] ? 2 : 1); bold++) { gobj *o = mkfont(-32, bold ? 700 : 400, 0, fc); uint8_t e[348], t[100]; memset(e, 0, 348); logfont(o, e); memcpy(e + 92, fc, 64); const char *st = bold ? "Bold" : "Regular"; for (int i = 0; st[i]; i++) e[220 + 2 * i] = st[i]; const char *sc = "Western"; for (int i = 0; sc[i]; i++) e[284 + 2 * i] = sc[i]; memset(t, 0, 100); tm(o, t); uint32_t nt[4] = {bold ? 0x20 : 0x40, CTFontGetUnitsPerEm(o->ct), CTFontGetUnitsPerEm(o->ct), CTFontGetUnitsPerEm(o->ct) / 2}; memcpy(t + 60, nt, 16); uint32_t sig[6] = {0x3, 0, 0, 0, 0x1, 0}; memcpy(t + 76, sig, 24); r = GCALL(int, cb, 4, W32_LOW(e, sizeof e), W32_LOW(t, sizeof t), 4, lp); CFRelease(o->ct); free(o); if (!r) return r; } } return r; } }
  static int glyphs(gobj *f, const uint16_t *s, int n, CGGlyph *g) { CTFontGetGlyphsForCharacters(f->ct, s, g, n); return n; }
@@ -1535,7 +2037,7 @@ index 3afc4f5..8af0432 100644
  G(GetCharABCWidthsW, int, gdc *d, uint32_t a, uint32_t z, int32_t *o) { for (uint32_t c = a; c <= z; c++) { UniChar u = c; CGGlyph g; CTFontGetGlyphsForCharacters(cur(d)->ct, &u, &g, 1); abc(cur(d), g, o + 3 * (c - a)); } return 1; }
  G(GetCharABCWidthsFloatW, int, gdc *d, uint32_t a, uint32_t z, float *o) { for (uint32_t c = a; c <= z; c++) { UniChar u = c; CGGlyph g; CTFontGetGlyphsForCharacters(cur(d)->ct, &u, &g, 1); int32_t v[3]; abc(cur(d), g, v); for (int k = 0; k < 3; k++) o[3 * (c - a) + k] = v[k]; } return 1; }
 diff --git a/w64/gdi.h b/w64/gdi.h
-index f9e3ffa..e8722d0 100644
+index f9e3ffa..a6a2695 100644
 --- a/w64/gdi.h
 +++ b/w64/gdi.h
 @@ -1,7 +1,7 @@
@@ -1543,7 +2045,7 @@ index f9e3ffa..e8722d0 100644
  /* kinds: 1 bitmap 2 brush 3 other 4 font 5 pen 6 region 8 icon 9 device 10 cursor 11 image list */
  typedef struct gobj { int kind, w, h, bpp, stride, own; uint8_t *bits; uint32_t pal[256], color; void *ct; float em, asc, desc, lead; int weight, italic, height; uint16_t face[32];
 -    int stock, style, nr, hotx, hoty; struct gobj *pat; int32_t *rr; uint32_t *px; int under; } gobj;
-+    int stock, style, nr, hotx, hoty; struct gobj *pat; int32_t *rr; uint32_t *px; int under; int noaa, ppem, theight; void *ftf; int16_t *fadv; } gobj;   /* noaa: a font asked for without smoothing */
++    int stock, style, nr, hotx, hoty; struct gobj *pat; int32_t *rr; uint32_t *px; int under; int noaa, ppem, theight; void *ftf; int16_t *fadv; void **fgl; } gobj;   /* noaa: a font asked for without smoothing */
  typedef struct gdc { int kind; void *win; gobj *bmp, *br; uint32_t text, bk; int bkmode, align; gobj *font; int x, y;
      gobj *pen, *vis, *clip, *eff; int ox, oy, wx, wy, vx, vy, rop; uint32_t dcb, dcp; int smode, dirty; struct gdc *saved; int screen; } gdc;   /* screen: GetDC(NULL), read as a picture of the display */
  int w64_surface(void *win, uint32_t **px, int *W, int *H); void w64_surface_show(void *win); void w64_surface_dirty(void *win); void w64_surface_flush(void);
@@ -1573,21 +2075,23 @@ index 90928f7..f6ccd5b 100644
  U(DialogBoxIndirectParamW, int64_t, void *i, const uint8_t *t, void *o, void *f, int64_t l) { return rundlg(i, t, W(o), f, l); } U(DialogBoxIndirectParamA, int64_t, void *i, const uint8_t *t, void *o, void *f, int64_t l) { return rundlg(i, t, W(o), f, l); }
  U(DialogBoxParamW, int64_t, void *i, const uint16_t *n, void *o, void *f, int64_t l) { return rundlg(i, rget(i, 5, n, 0), W(o), f, l); } U(DialogBoxParamA, int64_t, void *i, const char *n, void *o, void *f, int64_t l) { uint16_t b[256]; return rundlg(i, rget(i, 5, anm(n, b), 0), W(o), f, l); }
 diff --git a/w64/user32.m b/w64/user32.m
-index 10a223e..7436f92 100644
+index 10a223e..096c7ed 100644
 --- a/w64/user32.m
 +++ b/w64/user32.m
-@@ -42,6 +42,10 @@
+@@ -42,6 +42,12 @@
      @autoreleasepool { NSEvent *e = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil subtype:0x5744 data1:0 data2:0]; if (e) [NSApp postEvent:e atStart:NO]; else __atomic_store_n(&g_wakeq, 0, __ATOMIC_RELEASE); } }
  static void wake_for(uint32_t tid) { if (!tid || tid == g_main_tid) wake_main(); }
  static void postt(uint32_t tid, w64win *w, uint32_t m, uint64_t wp, int64_t lp) { wake_for(tid); pthread_mutex_lock(&g_m); if (g_qw - g_qr < 4096) { g_qt[g_qw % 4096] = tid; msg64 *x = &g_q[g_qw++ % 4096]; x->h = w; x->m = m; x->w = wp; x->l = lp; x->t = (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000); x->x = (int)g_mx; x->y = (int)g_my; } else fprintf(stderr, "user32: message queue full\n"); pthread_cond_broadcast(&g_qc); pthread_mutex_unlock(&g_m); void w64_wake(void); w64_wake(); }
 +/* A display mode set by a full-screen DirectDraw game: the program's desktop is g_modew x g_modeh from then on, and is
-+   shown as one window on the Mac's own desktop, at g_modex, g_modey. Window positions and the pointer are the
-+   program's; only what goes to Cocoa, or comes from it, is moved. */
-+static int g_modex, g_modey, g_modew, g_modeh; static w64win *g_modewin;
++   shown as one window on the Mac's own desktop, its picture at g_modex, g_modey with g_modek points to a pixel. Window
++   positions and the pointer are the program's; only what goes to Cocoa, or comes from it, is moved and scaled. */
++static int g_modew, g_modeh; static double g_modex, g_modey, g_modek = 1; static w64win *g_modewin;
++static double mode_px(double v, int n) { v /= g_modek; return v < 0 ? 0 : v > n - 1 ? n - 1 : v; }
++static void mode_place(void), mode_layout(void);   /* win.h */
  static void post(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (w && m == 0x200) { pthread_mutex_lock(&g_m); for (uint32_t i = g_qr; i != g_qw; i++) { msg64 *x = &g_q[i % 4096]; if (x->h == w && x->m == m && (i + 1 == g_qw)) { x->w = wp; x->l = lp; x->x = (int)g_mx; x->y = (int)g_my; pthread_mutex_unlock(&g_m); return; } } pthread_mutex_unlock(&g_m); } postt(w ? w->tid : self(), w, m, wp, lp); }
  static int quit_take(uint32_t me, int rm, int *code); W64_LINK WINAPI64 void w_user32_PostQuitMessage(int c);
  /* a message sent to another thread's window runs on that thread, when it next looks at its messages */
-@@ -65,11 +69,17 @@
+@@ -65,16 +71,26 @@
          qwait(10); }
      int64_t res = q->res; free(q); pthread_mutex_unlock(&g_m); return res; }
  static int64_t wsend(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { return wsend_t(w, m, wp, lp, ~0u, 0); }
@@ -1601,20 +2105,29 @@ index 10a223e..7436f92 100644
  - (BOOL)acceptsFirstResponder { return YES; }
  - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
  - (void)keyDown:(NSEvent *)e {}
++/* a window's picture is one pixel to a point, whatever the screen: on Retina AppKit would show it at half its size */
++- (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; self.layer.contentsScale = 1; self.layer.magnificationFilter = kCAFilterNearest; }
 +- (void)resetCursorRects { int blank = w64_mode_blank(self); if (blank) [self addCursorRect:self.bounds cursor:w64_blank_cursor()]; else [super resetCursorRects]; }
  @end
  @interface W64Win : NSWindow @end
  @implementation W64Win
-@@ -82,7 +92,7 @@ - (BOOL)windowShouldClose:(id)s { post(w, 0x10, 0, 0); return NO; }
+ - (BOOL)canBecomeKeyWindow { return YES; }
+ - (BOOL)canBecomeMainWindow { return YES; }
++/* the green button and the menu's Enter Full Screen: the game's window covers the screen, with no new Space */
++- (void)toggleFullScreen:(id)s { if (!g_modew || !alive(g_modewin) || g_modewin->win != self) return; NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:![d boolForKey:@"FullScreen"] forKey:@"FullScreen"]; mode_layout(); }
+ @end
+ @interface W64Del : NSObject <NSWindowDelegate> { @public w64win *w; } @end
+ @implementation W64Del
+@@ -82,7 +98,7 @@ - (BOOL)windowShouldClose:(id)s { post(w, 0x10, 0, 0); return NO; }
  - (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); post(w, 0x7fe0, 0, 0); }
  - (void)quitw:(id)s { post(w, 0x10, 0, 0); }
  - (void)windowDidResignKey:(id)n { memset(g_key, 0, 256); post(w, 6, 0, 0); if (![NSApp isActive]) post(w, 0x1c, 0, 0); }
 -- (void)moved { NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int x = c.origin.x, y = w64_screen().height - c.origin.y - c.size.height; post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y, (int64_t)((uint64_t)(uint32_t)(int)c.size.width << 32 | (uint32_t)(int)c.size.height)); }
-+- (void)moved { NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int x = c.origin.x - g_modex, y = w64_screen().height - c.origin.y - c.size.height - g_modey; if (w == g_modewin && g_modew) { g_modex += x; g_modey += y; x = y = 0; }   /* the player dragged the window: the desktop it stands for goes with it */ post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y, (int64_t)((uint64_t)(uint32_t)(int)c.size.width << 32 | (uint32_t)(int)c.size.height)); }
++- (void)moved { if (w == g_modewin && g_modew) { mode_place(); return; }   /* the player moved or sized the game's window: the desktop it stands for goes with it */ NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int x = c.origin.x - g_modex, y = w64_screen().height - c.origin.y - c.size.height - g_modey; post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y, (int64_t)((uint64_t)(uint32_t)(int)c.size.width << 32 | (uint32_t)(int)c.size.height)); }
  - (void)windowDidResize:(id)n { [self moved]; }
  - (void)windowDidMove:(id)n { [self moved]; }
  @end
-@@ -113,11 +123,17 @@ - (void)windowDidMove:(id)n { [self moved]; }
+@@ -113,11 +129,17 @@ - (void)windowDidMove:(id)n { [self moved]; }
  static void mouse_apply(void) {   /* main thread */
      int own = NSApp.isActive && !g_letgo; if (own != g_owned && getenv("W64_TRACE")) fprintf(stderr, "w64: mouse %s\n", own ? "taken by the game" : "given back"); g_owned = own;
      CGAssociateMouseAndMouseCursorPosition(!(own && g_clip));
@@ -1634,7 +2147,15 @@ index 10a223e..7436f92 100644
      [nc addObserverForName:NSApplicationDidBecomeActiveNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; g_letgo = 0; mouse_apply(); }];
  }
  /* a click in a window that is not the program's (the menu bar's tray icons, a Cocoa menu) is that window's own: it was
-@@ -140,7 +156,7 @@ static void mouse_watch(void) {   /* main thread, once */
+@@ -131,6 +153,7 @@ static void mouse_watch(void) {   /* main thread, once */
+     @autoreleasepool { autoclick(); mouse_watch(); NSEvent *e; NSDate *until = secs > 0 ? [NSDate dateWithTimeIntervalSinceNow:secs] : nil;
+     while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES])) { until = nil; w64win *w = of(e.window); if (!w && !(e.window && (NSEventMaskFromType(e.type) & W64_MOUSE_EVENTS))) w = g_focus; int fwd = 1;
+         if (w) { NSPoint p = e.window == w->win ? e.locationInWindow : [w->win convertPointFromScreen:[NSEvent mouseLocation]]; double H = w->win.contentView.bounds.size.height;
++            if (w == g_modewin && g_modew) { NSPoint q = [w->win convertPointToScreen:p]; p.x = mode_px(q.x - g_modex, g_modew); p.y = g_modeh - 1 - mode_px(w64_screen().height - q.y - g_modey, g_modeh); H = g_modeh - 1; }
+             switch (e.type) {
+             case NSEventTypeKeyDown: { int cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0, desk = w->kid || w->menu || w->owner; if (cmd && desk && e.keyCode != 12 && e.keyCode != 4) { g_key[0x11] = 0x80; keyev(w, e.keyCode, 1, e.isARepeat); keyev(w, e.keyCode, 0, 0); fwd = 0; } else if (!cmd) { keyev(w, e.keyCode, 1, e.isARepeat); g_chars = e.characters.length ? [e.characters characterAtIndex:0] : 0; if (desk && g_chars >= 32 && g_chars < 0xf700 && g_chars != 127 && !(e.modifierFlags & NSEventModifierFlagControl)) g_typed[e.keyCode & 127] = (uint16_t)g_chars; else g_typed[e.keyCode & 127] = 0; fwd = 0; } break; }
+             case NSEventTypeKeyUp: keyev(w, e.keyCode, 0, 0); fwd = 0; break;
+@@ -140,7 +163,7 @@ static void mouse_watch(void) {   /* main thread, once */
              case NSEventTypeLeftMouseDown: if (g_letgo) { g_letgo = 0; mouse_apply(); }   /* a click in the game takes it again */
                  if (getenv("PE2_INPUTLOG")) fprintf(stderr, "w64: left down in window %p (ours %d) at %.0f,%.0f\n", (void *)e.window, of(e.window) != 0, p.x, H - p.y);
                  g_mx = p.x; g_my = H - p.y; mouse(w, e.clickCount == 2 ? 0x203 : 0x201, 1, 1, 1, 0); break; case NSEventTypeLeftMouseUp: g_mx = p.x; g_my = H - p.y; mouse(w, 0x202, 1, 0, 2, 0); break;
@@ -1643,7 +2164,7 @@ index 10a223e..7436f92 100644
              case NSEventTypeScrollWheel: { int d = (int)(e.hasPreciseScrollingDeltas ? e.scrollingDeltaY * 12 : e.scrollingDeltaY * 120); g_mx = p.x; g_my = H - p.y; if (d) { mouse(w, 0x20a, 0, 0, 0x400, (uint64_t)(uint16_t)d << 16); if (w64_input_tap) w64_input_tap(3, d, 0); } break; }
              default: break; } }
          else if (getenv("PE2_INPUTLOG") && (e.type == NSEventTypeLeftMouseDown || e.type == NSEventTypeKeyDown)) fprintf(stderr, "w64: event %d with no window of ours\n", (int)e.type);
-@@ -160,8 +176,8 @@ sent to the main queue (the test hook's tray click) waited forever. The wait is
+@@ -160,8 +183,8 @@ sent to the main queue (the test hook's tray click) waited forever. The wait is
  static uint64_t nowms(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000; }
  static int due(msg64 *o, w64win *w) { uint32_t me = self(); uint64_t t = nowms(); for (int i = 0; i < 256; i++) if (g_tm[i].ms && g_tm[i].tid == me && (!w || g_tm[i].w == w) && t >= g_tm[i].due) { g_tm[i].due = t + g_tm[i].ms; memset(o, 0, sizeof *o); o->h = g_tm[i].w; o->m = 0x113; o->w = g_tm[i].id; o->l = (int64_t)g_tm[i].f; o->t = (uint32_t)t; return 1; } return 0; }
  static const char *nrw(const uint16_t *w, char *b, int n) { int i = 0; for (; w && w[i] && i < n - 1; i++) b[i] = (char)w[i]; b[i] = 0; return b; }
@@ -1654,56 +2175,127 @@ index 10a223e..7436f92 100644
  static int mine(void) { uint32_t me = self(); int r = 0; pthread_mutex_lock(&g_m); for (uint32_t i = g_qr; i != g_qw; i++) if (!g_qt[i % 4096] || g_qt[i % 4096] == me) { r = 1; break; } if (quit_take(me, 0, 0)) r = 1; for (sreq *q = g_sr; q; q = q->next) if (q->w->tid == me) r = 1; uint64_t t = nowms(); for (int i = 0; i < 256; i++) if (g_tm[i].ms && g_tm[i].tid == me && t >= g_tm[i].due) r = 1; pthread_mutex_unlock(&g_m); return r; }
  U(TranslateMessage, int, msg64 *m) { if (m->m != 0x100 || (g_key[0x11] && !(g_key[0x12]))) { if (m->m == 0x100 && g_key[0x11] && m->w >= 'A' && m->w <= 'Z') post(m->h, 0x102, m->w - 64, m->l); return m->m == 0x100; } { uint16_t ty = g_typed[g_code[m->w & 255]]; if (ty) { post(m->h, 0x102, ty, m->l); return 1; } } uint32_t k = (uint32_t)m->w; int sh = g_key[0x10] != 0; uint32_t c = k >= 'A' && k <= 'Z' ? (sh ? k : k + 32) : k >= '0' && k <= '9' ? (sh ? ")!@#$%^&*("[k - '0'] : k) : k == 0x20 || k == 8 || k == 13 || k == 27 || k == 9 ? k : 0; if (!c) { static const char *t = "\xba;:\xbb=+\xbc,<\xbd-_\xbe.>\xbf/?\xc0`~\xdb[{\xdc\\|\xdd]}\xde'\""; for (int i = 0; t[i]; i += 3) if ((uint8_t)t[i] == k) c = t[i + 1 + sh]; } if (c) post(m->h, 0x102, c, m->l); return c != 0; }
  static void *w_user32_CopyImage_(void *b, int x, int y) { WINAPI64 void *(*f)(void *, uint32_t, int, int, uint32_t) = w64_native_fn("user32.dll", "CopyImage"); return f(b, 0, x, y, 0); }
-@@ -202,8 +218,9 @@ static int64_t cbt(int code, uint64_t wp, int64_t lp) {
+@@ -202,8 +225,9 @@ static int64_t cbt(int code, uint64_t wp, int64_t lp) {
  static uint8_t keyst(int k) { k &= 255; uint8_t v = g_key[k] & 0x80; if (k == 0x14) v |= ([NSEvent modifierFlags] & NSEventModifierFlagCapsLock) ? 1 : 0; else if (k == 0x90) v |= 1; else v |= g_tog[k] & 1; return v; }
  U(GetKeyState, int16_t, int k) { uint8_t v = keyst(k); return (int16_t)((v & 0x80 ? 0x8000 : 0) | (v & 1)); }
  U(GetKeyboardState, int, uint8_t *o) { for (int i = 0; i < 256; i++) o[i] = keyst(i); return 1; }
 -U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } NSPoint m = [NSEvent mouseLocation]; p[0] = m.x; p[1] = w64_screen().height - m.y; return 1; }
 -U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if (getenv("W64_TRACE") && n++ < 3) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (!g_owned) return 1; CGWarpMouseCursorPosition(CGPointMake(x, y)); return 1; }
-+U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } NSPoint m = [NSEvent mouseLocation]; p[0] = (int)m.x - g_modex; p[1] = (int)(w64_screen().height - m.y) - g_modey;
-+    if (g_modew) { p[0] = p[0] < 0 ? 0 : p[0] >= g_modew ? g_modew - 1 : p[0]; p[1] = p[1] < 0 ? 0 : p[1] >= g_modeh ? g_modeh - 1 : p[1]; } return 1; }
-+U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if (getenv("W64_TRACE") && n++ < 3) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (!g_owned) return 1; CGWarpMouseCursorPosition(CGPointMake(x + g_modex, y + g_modey)); return 1; }
++U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } NSPoint m = [NSEvent mouseLocation]; p[0] = (int)m.x; p[1] = (int)(w64_screen().height - m.y);
++    if (g_modew) { p[0] = (int)mode_px(m.x - g_modex, g_modew); p[1] = (int)mode_px(w64_screen().height - m.y - g_modey, g_modeh); } return 1; }
++U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if (getenv("W64_TRACE") && n++ < 3) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (!g_owned) return 1; CGWarpMouseCursorPosition(CGPointMake(x * g_modek + g_modex, y * g_modek + g_modey)); return 1; }
  U(ShowCursor, int, int s) { static int c; c += s ? 1 : -1; int h = c < 0; if (h != g_hide) { g_hide = h; on_main(^{ mouse_apply(); }); } return c; }
  U(ClipCursor, int, const int32_t *r) { int k = r != 0; if (k != g_clip) { g_clip = k; on_main(^{ mouse_apply(); }); } return 1; }
  U(GetDesktopWindow, void *, void) { return &g_desk; }
+@@ -211,7 +235,7 @@ static int64_t cbt(int code, uint64_t wp, int64_t lp) {
+    (AdjustWindowRect adds nothing), so a program sizing its window from them gets the client size it asked for. Every
+    other size was 0 too, and Qt sized its tray icon from SM_CXSMICON: a 0x0 icon, so the tray icon was never added. */
+ U(GetSystemMetrics, int, int i) {
+-    NSSize s = w64_screen();
++    NSSize s = NSMakeSize(CX1, CY1);
+     switch (i) {
+     case 0: case 16: case 78: return s.width;                         /* screen, full-screen client, virtual screen */
+     case 1: case 17: case 79: return s.height;
 diff --git a/w64/win.h b/w64/win.h
-index 5814210..77d6d55 100644
+index 5814210..287c95d 100644
 --- a/w64/win.h
 +++ b/w64/win.h
-@@ -93,13 +93,22 @@ static int setpos(w64win *w, void *after, int x, int y, int cx, int cy, uint32_t
+@@ -93,13 +93,66 @@ static int setpos(w64win *w, void *after, int x, int y, int cx, int cy, uint32_t
      uint8_t b[40] = {0}; memcpy(b, &w, 8); memcpy(b + 8, &after, 8); int32_t v[5] = {x, y, cx, cy, (int)f}; memcpy(b + 16, v, 20); if (!(f & 0x400)) wsend(w, 0x46, 0, (int64_t)b); memcpy(v, b + 16, 20); x = v[0]; y = v[1]; cx = v[2]; cy = v[3]; f = v[4]; if (cx < 0) cx = 0; if (cy < 0) cy = 0; int ow = w->rw, oh = w->rh, ox = w->rx, oy = w->ry; int vis = w->parent ? shown(w) : 0;
      int nx = f & 2 ? w->rx : x, ny = f & 2 ? w->ry : y, nw = f & 1 ? w->rw : cx, nh = f & 1 ? w->rh : cy; int mv = nx != ox || ny != oy, sz = nw != ow || nh != oh;
      if (w->parent) { if (vis && (mv || sz)) under(w); w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (!(f & 4) && w->parent) { relink(w, after == (void *)-1 || after == (void *)-2 ? 0 : after); } if (vis && mv && !sz) invalall(w); }
 -    else { if (!nw || !nh) { nw = imax(nw, 1); nh = imax(nh, 1); } w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (w->win && (mv || sz)) { double H = w64_screen().height; NSRect c = NSMakeRect(nx, H - ny - nh, nw, nh); on_main(^{ [w->win setFrame:[w->win frameRectForContentRect:c] display:YES]; }); } if (!(f & 4) && w->win && w->shown && !(f & 0x10)) on_main(^{ [w->win orderFront:nil]; }); }
-+    else { if (!nw || !nh) { nw = imax(nw, 1); nh = imax(nh, 1); } w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (w->win && (mv || sz)) { double H = w64_screen().height; NSRect c = NSMakeRect(nx + g_modex, H - ny - nh - g_modey, nw, nh); on_main(^{ [w->win setFrame:[w->win frameRectForContentRect:c] display:YES]; }); } if (!(f & 4) && w->win && w->shown && !(f & 0x10)) on_main(^{ [w->win orderFront:nil]; }); }
++    else { if (!nw || !nh) { nw = imax(nw, 1); nh = imax(nh, 1); } w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (w->win && (mv || sz) && !(g_modew && w == g_modewin)) { double H = w64_screen().height; NSRect c = NSMakeRect(nx * g_modek + g_modex, H - ny * g_modek - nh - g_modey, nw, nh); on_main(^{ [w->win setFrame:[w->win frameRectForContentRect:c] display:YES]; }); } if (!(f & 4) && w->win && w->shown && !(f & 0x10)) on_main(^{ [w->win orderFront:nil]; }); }
      if (f & 0x80 && (w->parent ? w->style & 0x10000000 : w->shown)) { if (w->parent) { under(w); w->style &= ~0x10000000; } else showwin(w, 0); }
      /* SWP_FRAMECHANGED resizes only when the client area really changed (a border or scroll bar came or went): MFC
         frames it during WM_CREATE, and an unconditional WM_SIZE laid out WinMerge's splitter before it had its panes */
      int fc = 0; if (f & 0x20 && !sz) { int cw, ch; csize(w, &cw, &ch); fc = w->lcset && (cw != w->lcw || ch != w->lch); }
      if (mv || sz || f & 0x20) { sized(w, fc ? ow - 1 : ow, oh, mv); } else wsend(w, 0x47, 0, (int64_t)b);
      if (f & 0x40) showwin(w, f & 0x10 ? 4 : 5); return 1; }
++/* Where the mode's picture is in its window now: as large as fits, in the middle (the layer's ResizeAspect shows it so).
++   On the main thread. */
++static NSScreen *mode_screen(void) { NSScreen *s = g_modewin->win.screen; return s ? s : NSScreen.mainScreen; }
++static void mode_place(void) {
++    if (!g_modew || !alive(g_modewin) || !g_modewin->win) return; NSWindow *n = g_modewin->win; NSView *v = n.contentView;
++    NSRect c = [n convertRectToScreen:v.bounds]; double top = 0; if (n.styleMask == NSWindowStyleMaskBorderless) { if (@available(macOS 12, *)) top = mode_screen().safeAreaInsets.top; }
++    double h = c.size.height - top, k = MIN(c.size.width / g_modew, h / g_modeh); if (k <= 0) return;
++    g_modek = k; g_modex = c.origin.x + (c.size.width - g_modew * k) / 2; g_modey = w64_screen().height - c.origin.y - c.size.height + top + (h - g_modeh * k) / 2;
++    /* whole pixels of the screen to a pixel of the game stay sharp; between two whole numbers they are blended */
++    double px = k * mode_screen().backingScaleFactor; int sharp = px >= 3 || (px > .99 && px - (int)(px + .01) < .02);
++    [CATransaction begin]; [CATransaction setDisableActions:YES];
++    for (CALayer *l in v.layer.sublayers) { l.frame = NSMakeRect((c.size.width - g_modew * k) / 2, (h - g_modeh * k) / 2, g_modew * k, g_modeh * k); l.autoresizingMask = 0; l.magnificationFilter = sharp ? kCAFilterNearest : kCAFilterLinear; }
++    [CATransaction commit]; [n invalidateCursorRectsForView:v];
++    if (getenv("W64_MODE_TRACE")) fprintf(stderr, "w64: mode %dx%d in a %.0fx%.0f view: picture at %.1f,%.1f, %.4f points a pixel, %s\n", g_modew, g_modeh, c.size.width, c.size.height, g_modex, g_modey, k, sharp ? "sharp" : "blended");
++}
++/* the game's window as the player wants it: over the whole screen (remembered as FullScreen), or a window of the mode's
++   size, smaller when that does not fit. On the main thread. */
++static void mode_menu(NSWindow *n) {   /* a program with no menu of its own gets the Mac's usual few */
++    static NSMenuItem *fs; if (fs) fs.title = [NSUserDefaults.standardUserDefaults boolForKey:@"FullScreen"] ? @"Exit Full Screen" : @"Enter Full Screen";
++    if (g_modewin->menu || (fs && fs.menu.supermenu == NSApp.mainMenu)) return;   /* AppKit puts in a menu bar of its own with nothing in it */
++    NSMenu *bar = [[NSMenu alloc] initWithTitle:@""], *am = [[NSMenu alloc] initWithTitle:@""], *vm = [[NSMenu alloc] initWithTitle:@"View"];
++    [am addItemWithTitle:@"Hide" action:@selector(hide:) keyEquivalent:@"h"]; [am addItem:[NSMenuItem separatorItem]]; [am addItemWithTitle:@"Quit" action:@selector(performClose:) keyEquivalent:@"q"];
++    fs = [vm addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"]; fs.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand; vm.autoenablesItems = NO;
++    NSMenuItem *a = [bar addItemWithTitle:@"" action:nil keyEquivalent:@""], *v = [bar addItemWithTitle:@"View" action:nil keyEquivalent:@""]; a.submenu = am; v.submenu = vm; NSApp.mainMenu = bar; mode_menu(n);
++}
++static void mode_layout(void) {
++    if (!g_modew || !alive(g_modewin) || !g_modewin->win) return; NSWindow *n = g_modewin->win; NSScreen *s = mode_screen(); NSString *t = n.title;
++    int full = [NSUserDefaults.standardUserDefaults boolForKey:@"FullScreen"]; NSUInteger want = full ? NSWindowStyleMaskBorderless : NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
++    NSApp.presentationOptions = full ? NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar : NSApplicationPresentationDefault;
++    if (n.styleMask != want) n.styleMask = want;
++    n.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary; n.backgroundColor = NSColor.blackColor; n.contentView.layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
++    if (full) { n.hasShadow = NO; [n setFrame:s.frame display:YES]; }
++    else {
++        n.title = t ? t : @""; n.hasShadow = YES; n.contentAspectRatio = NSMakeSize(g_modew, g_modeh); n.contentMinSize = NSMakeSize(320, 320.0 * g_modeh / g_modew);
++        NSRect a = s.visibleFrame; double bar = [n frameRectForContentRect:NSMakeRect(0, 0, 100, 100)].size.height - 100, k = MIN(1, MIN(a.size.width / g_modew, (a.size.height - bar) / g_modeh));
++        double w = floor(g_modew * k), h = floor(g_modeh * k); NSRect c = NSMakeRect(floor(a.origin.x + (a.size.width - w) / 2), floor(a.origin.y + (a.size.height - bar - h) / 2), w, h);
++        [n setFrame:[n frameRectForContentRect:c] display:YES];
++    }
++    mode_menu(n);
++    [n makeKeyAndOrderFront:nil]; [n makeFirstResponder:n.contentView]; mode_place();
++}
++void w64_mode_placed(void) { on_main(^{ mode_place(); }); }   /* a layer was added to the window */
++/* the share of the main screen's height that is beside the camera */
++double w64_notch(void) { __block double r = 0; on_main(^{ NSScreen *s = NSScreen.screens.firstObject; if (@available(macOS 12, *)) if (s) r = s.safeAreaInsets.top / s.frame.size.height; }); return r; }
 +/* called on the program's own thread, as SetDisplayMode is: the window is moved and sized there, with its messages */
 +void w64_display_mode(void *h, int mw, int mh) {
-+    w64win *w = W(h); g_modew = mw; g_modeh = mh; g_modewin = w; __block NSSize s; on_main(^{ s = [NSScreen mainScreen].frame.size; });
-+    if (!mw) { g_modex = g_modey = 0; return; }
-+    g_modex = mw < s.width ? (int)(s.width - mw) / 2 : 0; g_modey = mh + 60 < s.height ? (int)(s.height - mh) / 2 : mh < s.height ? (int)s.height - mh : 0;
++    static int lw, lh; static w64win *lwin; w64win *w = W(h); g_modew = mw; g_modeh = mh; g_modewin = w;
++    if (!mw) { g_modex = g_modey = 0; g_modek = 1; lw = 0; on_main(^{ if (NSApp) NSApp.presentationOptions = NSApplicationPresentationDefault; }); return; }
 +    if (!w) return; if (!w->shown) showwin(w, 5);   /* EverQuest's login never shows its window: full-screen DirectDraw does */
 +    if (w->rx == 0 && w->ry == 0 && w->rw == mw && w->rh == mh) w->rw = 0;   /* same size, new place: still to be moved */
-+    setpos(w, 0, 0, 0, mw, mh, 0x10); on_main(^{ if (w->win) { w->win.movableByWindowBackground = NO; [w->win makeKeyAndOrderFront:nil]; }  mouse_apply(); });
++    setpos(w, 0, 0, 0, mw, mh, 0x10); int same = lw == mw && lh == mh && lwin == w; lw = mw; lh = mh; lwin = w;
++    on_main(^{ if (w->win) { w->win.movableByWindowBackground = NO; if (same) { [w->win makeKeyAndOrderFront:nil]; mode_place(); } else mode_layout(); } mouse_apply(); });
 +}
  U(SetWindowPos, int, void *h, void *a, int x, int y, int cx, int cy, uint32_t f) { return setpos(W(h), a, x, y, cx, cy, f); }
  U(MoveWindow, int, void *h, int x, int y, int cx, int cy, int r) { return setpos(W(h), 0, x, y, cx, cy, 0x14); }
  U(BeginDeferWindowPos, void *, int n) { return calloc(1, 16); }
-@@ -139,7 +148,7 @@ U(GetClassInfoW, int, void *i, void *n, uint8_t *o) { return clsinfo(n, 0, o, 0)
+@@ -139,7 +192,7 @@ U(GetClassInfoW, int, void *i, void *n, uint8_t *o) { return clsinfo(n, 0, o, 0)
  U(GetClassInfoA, int, void *i, void *n, uint8_t *o) { return clsinfo(n, 1, o, 0); }
  typedef struct hm hm; static void setmenu(w64win *w, hm *m); static hm *loadmenu(void *inst, const uint16_t *id); static void destroywin(w64win *w);
  static void mkns(w64win *o, uint32_t style, uint32_t ex, int x, int y, int w, int h) { on_main(^{ @autoreleasepool { [NSApplication sharedApplication]; static int once; if (!once++) { [NSApp setActivationPolicy:w64_plugin_mode ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular]; [NSApp finishLaunching]; } int cap = (style & 0xc00000) == 0xc00000; NSRect sf = [NSScreen mainScreen].frame; NSUInteger mask = cap ? NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | (style & 0x20000 || !o->owner ? NSWindowStyleMaskMiniaturizable : 0) | (style & 0x40000 ? NSWindowStyleMaskResizable : 0) : NSWindowStyleMaskBorderless;
 -        o->win = [[W64Win alloc] initWithContentRect:NSMakeRect(x, sf.size.height - y - h, w, h) styleMask:mask backing:NSBackingStoreBuffered defer:NO]; W64View *v = [[W64View alloc] initWithFrame:NSMakeRect(0, 0, w, h)]; v.wantsLayer = YES; v.layer.contentsGravity = kCAGravityTopLeft; v.layer.geometryFlipped = NO; o->win.contentView = v; o->win.releasedWhenClosed = NO; o->win.acceptsMouseMovedEvents = YES; o->win.title = o->t16 ? ns(o->t16) : @""; if (o->owner || (style & 0x80000000 && !cap)) o->win.level = ex & 8 ? NSFloatingWindowLevel : o->owner ? NSModalPanelWindowLevel - 5 : NSNormalWindowLevel; if (!cap) o->win.hasShadow = YES; W64Del *d = [W64Del new]; d->w = o; o->win.delegate = d; g_app = 1; } }); }
-+        o->win = [[W64Win alloc] initWithContentRect:NSMakeRect(x + g_modex, sf.size.height - y - h - g_modey, w, h) styleMask:mask backing:NSBackingStoreBuffered defer:NO]; W64View *v = [[W64View alloc] initWithFrame:NSMakeRect(0, 0, w, h)]; v.wantsLayer = YES; v.layer.contentsGravity = kCAGravityTopLeft; v.layer.geometryFlipped = NO; o->win.contentView = v; o->win.releasedWhenClosed = NO; o->win.acceptsMouseMovedEvents = YES; o->win.title = o->t16 ? ns(o->t16) : @""; if (o->owner || (style & 0x80000000 && !cap)) o->win.level = ex & 8 ? NSFloatingWindowLevel : o->owner ? NSModalPanelWindowLevel - 5 : NSNormalWindowLevel; if (!cap) o->win.hasShadow = YES; W64Del *d = [W64Del new]; d->w = o; o->win.delegate = d; g_app = 1; } }); }
++        o->win = [[W64Win alloc] initWithContentRect:NSMakeRect(x * g_modek + g_modex, sf.size.height - y * g_modek - h - g_modey, w, h) styleMask:mask backing:NSBackingStoreBuffered defer:NO]; W64View *v = [[W64View alloc] initWithFrame:NSMakeRect(0, 0, w, h)]; v.wantsLayer = YES; v.layer.contentsGravity = kCAGravityTopLeft; v.layer.contentsScale = 1; v.layer.geometryFlipped = NO; o->win.contentView = v; o->win.releasedWhenClosed = NO; o->win.acceptsMouseMovedEvents = YES; o->win.title = o->t16 ? ns(o->t16) : @""; if (o->owner || (style & 0x80000000 && !cap)) o->win.level = ex & 8 ? NSFloatingWindowLevel : o->owner ? NSModalPanelWindowLevel - 5 : NSNormalWindowLevel; if (!cap) o->win.hasShadow = YES; W64Del *d = [W64Del new]; d->w = o; o->win.delegate = d; g_app = 1; } }); }
  static w64win *mkwin(const void *cn, int ansi, const void *title, uint32_t ex, uint32_t style, int x, int y, int w, int h, w64win *par, void *menu, void *inst, void *param) { wcls *c = findc(cn, ansi); if (!c) { char b[256]; cname(cn, ansi, b); fprintf(stderr, "win: no class %s\n", b); return 0; } int msgonly = par == (w64win *)-3; w64win *pw = msgonly ? 0 : W(par); int child = (style & 0x40000000) && pw; 
      w64win *o = calloc(1, sizeof *o); o->magic = 0x57363457; o->proc = c->p; o->cs = c->style; o->br = c->br; o->klass = (int)(c - g_wc); o->inst = inst; o->ansi = c->ansi; o->nx = c->extra; o->xb = calloc(1, c->extra + 64); snprintf(o->cls, 64, "%s", c->n); o->tid = self(); o->msgonly = msgonly; o->style = style & ~0x10000000; o->ex = ex; o->sbon[0] = !!(style & 0x100000); o->sbon[1] = !!(style & 0x200000); o->sb[0].max = o->sb[1].max = 100;
      if (title && (uint64_t)title > 0x10000) o->t16 = ansi ? w16(title) : wdup(title); if (child) o->id = (uint64_t)menu; int defd = 0; if (x == (int)0x80000000) { x = child ? 0 : 60; y = child ? 0 : 60; } if (w == (int)0x80000000) { w = child ? 0 : 1280; h = child ? 0 : 720; defd = 1; } if (!child && !msgonly && (w <= 0 || h <= 0)) { if (w <= 0) w = style & 0x80000000 || pw ? 1 : 1280; if (h <= 0) h = style & 0x80000000 || pw ? 1 : 720; } if (w < 0) w = 0; if (h < 0) h = 0; o->rx = x; o->ry = y; o->rw = w; o->rh = h; o->owner = child ? 0 : pw ? top(pw) : 0;
-@@ -289,6 +298,7 @@ U(TrackMouseEvent, int, const uint8_t *p) { w64win *w = W(P64(p, 8)); if (w && I
+@@ -206,7 +259,7 @@ U(GetClassLongW, uint32_t, void *w, int i) { return (uint32_t)gcl(W(w), i); }
+ U(GetClassLongA, uint32_t, void *w, int i) { return (uint32_t)gcl(W(w), i); }
+ U(SetClassLongW, uint32_t, void *w, int i, int v) { return (uint32_t)scl(W(w), i, v); }
+ U(GetParent, void *, void *h) { w64win *w = W(h); return w ? w->parent ? w->parent : w->owner : 0; }
+-U(SetParent, void *, void *h, void *p) { w64win *w = W(h), *n = W(p); if (!w) return 0; w64win *o = w->parent; if (o == n) return o; if (o) { if (shown(w)) under(w); w64win **q = &o->kid; while (*q && *q != w) q = &(*q)->next; if (*q) *q = w->next; } else if (w->win) { on_main(^{ [w->win orderOut:nil]; }); w64_surface_gone(w); } w->parent = n; w->next = 0; if (n) { w->next = n->kid; n->kid = w; if (w->shown) w->style |= 0x10000000; invalall(w); } else { on_main(^{ if (!w->win) { w->win = [[W64Win alloc] initWithContentRect:NSMakeRect(100, 100, w->rw ? w->rw : 1, w->rh ? w->rh : 1) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO]; W64View *v = [[W64View alloc] initWithFrame:NSZeroRect]; v.wantsLayer = YES; v.layer.contentsGravity = kCAGravityTopLeft; w->win.contentView = v; w->win.releasedWhenClosed = NO; w->win.acceptsMouseMovedEvents = YES; W64Del *d = [W64Del new]; d->w = w; w->win.delegate = d; } }); w->shown = 0; } return o; }
++U(SetParent, void *, void *h, void *p) { w64win *w = W(h), *n = W(p); if (!w) return 0; w64win *o = w->parent; if (o == n) return o; if (o) { if (shown(w)) under(w); w64win **q = &o->kid; while (*q && *q != w) q = &(*q)->next; if (*q) *q = w->next; } else if (w->win) { on_main(^{ [w->win orderOut:nil]; }); w64_surface_gone(w); } w->parent = n; w->next = 0; if (n) { w->next = n->kid; n->kid = w; if (w->shown) w->style |= 0x10000000; invalall(w); } else { on_main(^{ if (!w->win) { w->win = [[W64Win alloc] initWithContentRect:NSMakeRect(100, 100, w->rw ? w->rw : 1, w->rh ? w->rh : 1) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO]; W64View *v = [[W64View alloc] initWithFrame:NSZeroRect]; v.wantsLayer = YES; v.layer.contentsGravity = kCAGravityTopLeft; v.layer.contentsScale = 1; w->win.contentView = v; w->win.releasedWhenClosed = NO; w->win.acceptsMouseMovedEvents = YES; W64Del *d = [W64Del new]; d->w = w; w->win.delegate = d; } }); w->shown = 0; } return o; }
+ U(GetAncestor, void *, void *h, uint32_t f) { if (FWL(h)) return f == 1 ? 0 : h; w64win *w = W(h); if (!w) return 0; if (f == 1) return w->parent; w = top(w); if (f == 3) while (W(w->owner)) w = w->owner; return w; }
+ U(IsChild, int, void *a, void *b) { w64win *p = W(a), *w = W(b); if (!p || !w) return 0; for (w = w->parent; w; w = w->parent) if (w == p) return 1; return 0; }
+ U(GetWindow, void *, void *h, uint32_t c) { w64win *w = W(h); if (!w) return 0; switch (c) { case 5: return w->kid; case 2: return w->next; case 4: return w->owner; case 3: if (w->parent) { w64win *k = w->parent->kid, *p = 0; for (; k && k != w; k = k->next) p = k; return p; } return 0; case 0: return w->parent ? w->parent->kid : w; case 1: { if (!w->parent) return w; w64win *k = w; while (k->next) k = k->next; return k; } } return 0; }
+@@ -275,7 +328,7 @@ static int nchit(w64win *w, int x, int y) { int a, b, l, t, r, bb; wo(w, &a, &b)
+ static void setcur(w64win *w, int ht, uint32_t m) { wsend(w, 0x20, (uint64_t)w, ht | (int64_t)m << 16); }
+ static struct { w64win *w; } g_leave;
+ /* turns a queued top-window mouse or key message into the one the program sees; 0 = swallowed */
+-static int fix(msg64 *o) { w64win *t = o->h; if (o->m == 0x7fe1) { if (!W(t)) return 0; int32_t r[4] = {(int32_t)(o->w >> 32), (int32_t)o->w, (int32_t)(o->l >> 32), (int32_t)o->l}; int ow = t->rw, oh = t->rh, ox = t->rx, oy = t->ry; t->rx = r[0]; t->ry = r[1]; t->rw = r[2]; t->rh = r[3]; if (ow != r[2] || oh != r[3] || ox != r[0] || oy != r[1]) sized(t, ow, oh, ox != r[0] || oy != r[1]); return 0; }
++static int fix(msg64 *o) { w64win *t = o->h; if (o->m == 0x7fe1) { if (!W(t) || (g_modew && t == g_modewin)) return 0;   /* sent before the mode was set: its size is the mode's now */ int32_t r[4] = {(int32_t)(o->w >> 32), (int32_t)o->w, (int32_t)(o->l >> 32), (int32_t)o->l}; int ow = t->rw, oh = t->rh, ox = t->rx, oy = t->ry; t->rx = r[0]; t->ry = r[1]; t->rw = r[2]; t->rh = r[3]; if (ow != r[2] || oh != r[3] || ox != r[0] || oy != r[1]) sized(t, ow, oh, ox != r[0] || oy != r[1]); return 0; }
+     if (o->m == 0x7fe0) { if (!W(t)) return 0; if (!usable(t)) { for (int i = 0; i < g_nw; i++) if (g_w[i] && g_w[i]->owner == t && g_w[i]->shown && usable(g_w[i])) { activate(g_w[i]); break; } return 0; } wsend(t, 0x1c, 1, 0); wsend(t, 0x86, 1, 0); wsend(t, 6, 1, 0); if (!W(g_focus) || top(g_focus) != t) { w64win *f = W(t->lastf); if (!f || top(f) != t || !usable(f)) f = t; setfocus(f); } return 0; }
+     if (!o->h || !W(o->h)) return o->h == 0; if (o->m >= 0x100 && o->m <= 0x108) { if (!t->parent && W(g_focus) && o->m <= 0x105 && top(g_focus) == t && g_focus->tid == self()) o->h = g_focus; if (!usable(o->h)) return 0; return 1; }
+     if (o->m < 0x200 || o->m > 0x20e || t->parent) return 1; int big = o->m == 0x20a || o->m == 0x20e; int x = (int16_t)o->l, y = (int16_t)(o->l >> 16); w64win *c = W(g_cap); w64win *k = c && top(c) == t ? c : c ? c : (t->kid ? kidat(t, x, y) : t); if (!usable(k)) { if (o->m == 0x201 && !usable(top(k))) for (int i = 0; i < g_nw; i++) if (g_w[i] && g_w[i]->owner == top(k) && g_w[i]->shown && usable(g_w[i])) { w64win *z = g_w[i]; on_main(^{ [z->win makeKeyAndOrderFront:nil]; }); } return 0; } int ht = c ? 1 : nchit(k, x, y); int sx = x + t->rx, sy = y + t->ry;
+@@ -289,6 +342,7 @@ U(TrackMouseEvent, int, const uint8_t *p) { w64win *w = W(P64(p, 8)); if (w && I
  /* default handling */
  static int64_t dismenu(w64win *w); static void ctlcolor(w64win *w, gdc *d);
  static int64_t defp(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (!W(w)) return 0; switch (m) {
