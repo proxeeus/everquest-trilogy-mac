@@ -207,8 +207,8 @@ static id<MTLTexture> texture_of(ddsurf *s) {
             if (m->bpp == 16) for (int x = 0; x < m->w; x++) o[x] = dd_px_to_bgra(m, ((const uint16_t *)r)[x]);
             else if (m->bpp == 32) { if (m->amask == 0xFF000000u && m->rmask == 0xFF0000) memcpy(o, r, (size_t)m->w * 4); else for (int x = 0; x < m->w; x++) o[x] = dd_px_to_bgra(m, ((const uint32_t *)r)[x]); }
             else for (int x = 0; x < m->w; x++) o[x] = dd_px_to_bgra(m, m->bpp == 24 ? (uint32_t)(r[3 * x] | r[3 * x + 1] << 8 | r[3 * x + 2] << 16) : r[x]); }
-        if (s->has_srckey) for (int y = 0; y < m->h; y++) for (int x = 0; x < m->w; x++) { uint32_t v = m->bpp == 16 ? ((uint16_t *)(m->px + y * m->pitch))[x] : m->bpp == 32 ? ((uint32_t *)(m->px + y * m->pitch))[x] : m->px[y * m->pitch + x];
-            if (v >= s->srckey_lo && v <= s->srckey_hi) tmp[y * m->w + x] &= 0xFFFFFF; }
+        uint32_t kb = m->bpp == 32 ? (m->rmask | m->gmask | m->bmask | m->amask) : ~0u; if (s->has_srckey) for (int y = 0; y < m->h; y++) for (int x = 0; x < m->w; x++) { uint32_t v = m->bpp == 16 ? ((uint16_t *)(m->px + y * m->pitch))[x] : m->bpp == 32 ? ((uint32_t *)(m->px + y * m->pitch))[x] : m->px[y * m->pitch + x];
+            if (m->bpp == 32) v &= kb; if (v >= (s->srckey_lo & kb) && v <= (s->srckey_hi & kb)) tmp[y * m->w + x] &= 0xFFFFFF; }
         [t replaceRegion:MTLRegionMake2D(0, 0, (NSUInteger)m->w, (NSUInteger)m->h) mipmapLevel:(NSUInteger)l withBytes:tmp bytesPerRow:(NSUInteger)m->w * 4];
     }
     free(tmp); [(id)s->tex release]; s->tex = t; s->tex_uniq = u; return t;

@@ -466,6 +466,7 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
     int dw = dr.r - dr.l, dh = dr.b - dr.t, sw = sr.r - sr.l, sh = sr.b - sr.t;
     if (dw <= 0 || dh <= 0 || sw <= 0 || sh <= 0) return;
     int same = d->bpp == s->bpp && (d->bpp == 8 || (d->rmask == s->rmask && d->gmask == s->gmask && d->bmask == s->bmask));
+    uint32_t kb = s->bpp == 32 ? (s->rmask | s->gmask | s->bmask | s->amask) : ~0u; klo &= kb; khi &= kb;   /* the bits that are colour */
     for (int y = 0; y < dh; y++) {
         int ty = dr.t + y; if (ty < 0 || ty >= d->h) continue;
         int sy = sr.t + (my ? (dh - 1 - y) : y) * sh / dh; if (sy < 0 || sy >= s->h) continue;
@@ -475,14 +476,14 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
         if (same && key && !mx && dw == sw && d->bpp >= 16 && d->bpp != 24 && dr.l >= 0 && dr.r <= d->w && sr.l >= 0 && sr.r <= s->w) {
             void *to = d->px + ty * d->pitch + dr.l * (d->bpp / 8); const void *from = s->px + sy * s->pitch + sr.l * (s->bpp / 8);
             if (d->bpp == 16) { uint16_t *q = to; const uint16_t *v = from; for (int x = 0; x < dw; x++) if (v[x] < klo || v[x] > khi) q[x] = v[x]; }
-            else { uint32_t *q = to; const uint32_t *v = from; for (int x = 0; x < dw; x++) if (v[x] < klo || v[x] > khi) q[x] = v[x]; }
+            else { uint32_t *q = to; const uint32_t *v = from; for (int x = 0; x < dw; x++) if ((v[x] & kb) < klo || (v[x] & kb) > khi) q[x] = v[x]; }
             continue;
         }
         for (int x = 0; x < dw; x++) {
             int tx = dr.l + x; if (tx < 0 || tx >= d->w) continue;
             int sx = sr.l + (mx ? (dw - 1 - x) : x) * sw / dw; if (sx < 0 || sx >= s->w) continue;
             uint32_t v = get_px(s, sx, sy);
-            if (key && v >= klo && v <= khi) continue;
+            if (key && (v & kb) >= klo && (v & kb) <= khi) continue;
             put_px(d, tx, ty, same ? v : from_bgra(d, to_bgra(s, v)));
         }
     }
