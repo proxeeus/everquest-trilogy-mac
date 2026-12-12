@@ -93,21 +93,65 @@ static int setpos(w64win *w, void *after, int x, int y, int cx, int cy, uint32_t
     uint8_t b[40] = {0}; memcpy(b, &w, 8); memcpy(b + 8, &after, 8); int32_t v[5] = {x, y, cx, cy, (int)f}; memcpy(b + 16, v, 20); if (!(f & 0x400)) wsend(w, 0x46, 0, (int64_t)b); memcpy(v, b + 16, 20); x = v[0]; y = v[1]; cx = v[2]; cy = v[3]; f = v[4]; if (cx < 0) cx = 0; if (cy < 0) cy = 0; int ow = w->rw, oh = w->rh, ox = w->rx, oy = w->ry; int vis = w->parent ? shown(w) : 0;
     int nx = f & 2 ? w->rx : x, ny = f & 2 ? w->ry : y, nw = f & 1 ? w->rw : cx, nh = f & 1 ? w->rh : cy; int mv = nx != ox || ny != oy, sz = nw != ow || nh != oh;
     if (w->parent) { if (vis && (mv || sz)) under(w); w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (!(f & 4) && w->parent) { relink(w, after == (void *)-1 || after == (void *)-2 ? 0 : after); } if (vis && mv && !sz) invalall(w); }
-    else { if (!nw || !nh) { nw = imax(nw, 1); nh = imax(nh, 1); } w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (w->win && (mv || sz)) { double H = w64_screen().height; NSRect c = NSMakeRect(nx + g_modex, H - ny - nh - g_modey, nw, nh); on_main(^{ [w->win setFrame:[w->win frameRectForContentRect:c] display:YES]; }); } if (!(f & 4) && w->win && w->shown && !(f & 0x10)) on_main(^{ [w->win orderFront:nil]; }); }
+    else { if (!nw || !nh) { nw = imax(nw, 1); nh = imax(nh, 1); } w->rx = nx; w->ry = ny; w->rw = nw; w->rh = nh; if (w->win && (mv || sz) && !(g_modew && w == g_modewin)) { double H = w64_screen().height; NSRect c = NSMakeRect(nx * g_modek + g_modex, H - ny * g_modek - nh - g_modey, nw, nh); on_main(^{ [w->win setFrame:[w->win frameRectForContentRect:c] display:YES]; }); } if (!(f & 4) && w->win && w->shown && !(f & 0x10)) on_main(^{ [w->win orderFront:nil]; }); }
     if (f & 0x80 && (w->parent ? w->style & 0x10000000 : w->shown)) { if (w->parent) { under(w); w->style &= ~0x10000000; } else showwin(w, 0); }
     /* SWP_FRAMECHANGED resizes only when the client area really changed (a border or scroll bar came or went): MFC
        frames it during WM_CREATE, and an unconditional WM_SIZE laid out WinMerge's splitter before it had its panes */
     int fc = 0; if (f & 0x20 && !sz) { int cw, ch; csize(w, &cw, &ch); fc = w->lcset && (cw != w->lcw || ch != w->lch); }
     if (mv || sz || f & 0x20) { sized(w, fc ? ow - 1 : ow, oh, mv); } else wsend(w, 0x47, 0, (int64_t)b);
     if (f & 0x40) showwin(w, f & 0x10 ? 4 : 5); return 1; }
+/* Where the mode's picture is in its window now: as large as fits, in the middle (the layer's ResizeAspect shows it so).
+   On the main thread. */
+static NSScreen *mode_screen(void) { NSScreen *s = g_modewin->win.screen; return s ? s : NSScreen.mainScreen; }
+static void mode_place(void) {
+    if (!g_modew || !alive(g_modewin) || !g_modewin->win) return; NSWindow *n = g_modewin->win; NSView *v = n.contentView;
+    NSRect c = [n convertRectToScreen:v.bounds]; double top = 0; if (n.styleMask == NSWindowStyleMaskBorderless) { if (@available(macOS 12, *)) top = mode_screen().safeAreaInsets.top; }
+    double h = c.size.height - top, k = MIN(c.size.width / g_modew, h / g_modeh); if (k <= 0) return;
+    g_modek = k; g_modex = c.origin.x + (c.size.width - g_modew * k) / 2; g_modey = w64_screen().height - c.origin.y - c.size.height + top + (h - g_modeh * k) / 2;
+    /* whole pixels of the screen to a pixel of the game stay sharp; between two whole numbers they are blended */
+    double px = k * mode_screen().backingScaleFactor; int sharp = px >= 3 || (px > .99 && px - (int)(px + .01) < .02);
+    [CATransaction begin]; [CATransaction setDisableActions:YES];
+    for (CALayer *l in v.layer.sublayers) { l.frame = NSMakeRect((c.size.width - g_modew * k) / 2, (h - g_modeh * k) / 2, g_modew * k, g_modeh * k); l.autoresizingMask = 0; l.magnificationFilter = sharp ? kCAFilterNearest : kCAFilterLinear; }
+    [CATransaction commit]; [n invalidateCursorRectsForView:v];
+    if (getenv("W64_MODE_TRACE")) fprintf(stderr, "w64: mode %dx%d in a %.0fx%.0f view: picture at %.1f,%.1f, %.4f points a pixel, %s\n", g_modew, g_modeh, c.size.width, c.size.height, g_modex, g_modey, k, sharp ? "sharp" : "blended");
+}
+/* the game's window as the player wants it: over the whole screen (remembered as FullScreen), or a window of the mode's
+   size, smaller when that does not fit. On the main thread. */
+static void mode_menu(NSWindow *n) {   /* a program with no menu of its own gets the Mac's usual few */
+    static NSMenuItem *fs; if (fs) fs.title = [NSUserDefaults.standardUserDefaults boolForKey:@"FullScreen"] ? @"Exit Full Screen" : @"Enter Full Screen";
+    if (g_modewin->menu || (fs && fs.menu.supermenu == NSApp.mainMenu)) return;   /* AppKit puts in a menu bar of its own with nothing in it */
+    NSMenu *bar = [[NSMenu alloc] initWithTitle:@""], *am = [[NSMenu alloc] initWithTitle:@""], *vm = [[NSMenu alloc] initWithTitle:@"View"];
+    [am addItemWithTitle:@"Hide" action:@selector(hide:) keyEquivalent:@"h"]; [am addItem:[NSMenuItem separatorItem]]; [am addItemWithTitle:@"Quit" action:@selector(performClose:) keyEquivalent:@"q"];
+    fs = [vm addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"]; fs.keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand; vm.autoenablesItems = NO;
+    NSMenuItem *a = [bar addItemWithTitle:@"" action:nil keyEquivalent:@""], *v = [bar addItemWithTitle:@"View" action:nil keyEquivalent:@""]; a.submenu = am; v.submenu = vm; NSApp.mainMenu = bar; mode_menu(n);
+}
+static void mode_layout(void) {
+    if (!g_modew || !alive(g_modewin) || !g_modewin->win) return; NSWindow *n = g_modewin->win; NSScreen *s = mode_screen(); NSString *t = n.title;
+    int full = [NSUserDefaults.standardUserDefaults boolForKey:@"FullScreen"]; NSUInteger want = full ? NSWindowStyleMaskBorderless : NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable;
+    NSApp.presentationOptions = full ? NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar : NSApplicationPresentationDefault;
+    if (n.styleMask != want) n.styleMask = want;
+    n.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary; n.backgroundColor = NSColor.blackColor; n.contentView.layer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
+    if (full) { n.hasShadow = NO; [n setFrame:s.frame display:YES]; }
+    else {
+        n.title = t ? t : @""; n.hasShadow = YES; n.contentAspectRatio = NSMakeSize(g_modew, g_modeh); n.contentMinSize = NSMakeSize(320, 320.0 * g_modeh / g_modew);
+        NSRect a = s.visibleFrame; double bar = [n frameRectForContentRect:NSMakeRect(0, 0, 100, 100)].size.height - 100, k = MIN(1, MIN(a.size.width / g_modew, (a.size.height - bar) / g_modeh));
+        double w = floor(g_modew * k), h = floor(g_modeh * k); NSRect c = NSMakeRect(floor(a.origin.x + (a.size.width - w) / 2), floor(a.origin.y + (a.size.height - bar - h) / 2), w, h);
+        [n setFrame:[n frameRectForContentRect:c] display:YES];
+    }
+    mode_menu(n);
+    [n makeKeyAndOrderFront:nil]; [n makeFirstResponder:n.contentView]; mode_place();
+}
+void w64_mode_placed(void) { on_main(^{ mode_place(); }); }   /* a layer was added to the window */
+/* the share of the main screen's height that is beside the camera */
+double w64_notch(void) { __block double r = 0; on_main(^{ NSScreen *s = NSScreen.screens.firstObject; if (@available(macOS 12, *)) if (s) r = s.safeAreaInsets.top / s.frame.size.height; }); return r; }
 /* called on the program's own thread, as SetDisplayMode is: the window is moved and sized there, with its messages */
 void w64_display_mode(void *h, int mw, int mh) {
-    w64win *w = W(h); g_modew = mw; g_modeh = mh; g_modewin = w; __block NSSize s; on_main(^{ s = [NSScreen mainScreen].frame.size; });
-    if (!mw) { g_modex = g_modey = 0; return; }
-    g_modex = mw < s.width ? (int)(s.width - mw) / 2 : 0; g_modey = mh + 60 < s.height ? (int)(s.height - mh) / 2 : mh < s.height ? (int)s.height - mh : 0;
+    static int lw, lh; static w64win *lwin; w64win *w = W(h); g_modew = mw; g_modeh = mh; g_modewin = w;
+    if (!mw) { g_modex = g_modey = 0; g_modek = 1; lw = 0; on_main(^{ if (NSApp) NSApp.presentationOptions = NSApplicationPresentationDefault; }); return; }
     if (!w) return; if (!w->shown) showwin(w, 5);   /* EverQuest's login never shows its window: full-screen DirectDraw does */
     if (w->rx == 0 && w->ry == 0 && w->rw == mw && w->rh == mh) w->rw = 0;   /* same size, new place: still to be moved */
-    setpos(w, 0, 0, 0, mw, mh, 0x10); on_main(^{ if (w->win) { w->win.movableByWindowBackground = NO; [w->win makeKeyAndOrderFront:nil]; }  mouse_apply(); });
+    setpos(w, 0, 0, 0, mw, mh, 0x10); int same = lw == mw && lh == mh && lwin == w; lw = mw; lh = mh; lwin = w;
+    on_main(^{ if (w->win) { w->win.movableByWindowBackground = NO; if (same) { [w->win makeKeyAndOrderFront:nil]; mode_place(); } else mode_layout(); } mouse_apply(); });
 }
 U(SetWindowPos, int, void *h, void *a, int x, int y, int cx, int cy, uint32_t f) { return setpos(W(h), a, x, y, cx, cy, f); }
 U(MoveWindow, int, void *h, int x, int y, int cx, int cy, int r) { return setpos(W(h), 0, x, y, cx, cy, 0x14); }
@@ -148,7 +192,7 @@ U(GetClassInfoW, int, void *i, void *n, uint8_t *o) { return clsinfo(n, 0, o, 0)
 U(GetClassInfoA, int, void *i, void *n, uint8_t *o) { return clsinfo(n, 1, o, 0); }
 typedef struct hm hm; static void setmenu(w64win *w, hm *m); static hm *loadmenu(void *inst, const uint16_t *id); static void destroywin(w64win *w);
 static void mkns(w64win *o, uint32_t style, uint32_t ex, int x, int y, int w, int h) { on_main(^{ @autoreleasepool { [NSApplication sharedApplication]; static int once; if (!once++) { [NSApp setActivationPolicy:w64_plugin_mode ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular]; [NSApp finishLaunching]; } int cap = (style & 0xc00000) == 0xc00000; NSRect sf = [NSScreen mainScreen].frame; NSUInteger mask = cap ? NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | (style & 0x20000 || !o->owner ? NSWindowStyleMaskMiniaturizable : 0) | (style & 0x40000 ? NSWindowStyleMaskResizable : 0) : NSWindowStyleMaskBorderless;
-        o->win = [[W64Win alloc] initWithContentRect:NSMakeRect(x + g_modex, sf.size.height - y - h - g_modey, w, h) styleMask:mask backing:NSBackingStoreBuffered defer:NO]; W64View *v = [[W64View alloc] initWithFrame:NSMakeRect(0, 0, w, h)]; v.wantsLayer = YES; v.layer.contentsGravity = kCAGravityTopLeft; v.layer.geometryFlipped = NO; o->win.contentView = v; o->win.releasedWhenClosed = NO; o->win.acceptsMouseMovedEvents = YES; o->win.title = o->t16 ? ns(o->t16) : @""; if (o->owner || (style & 0x80000000 && !cap)) o->win.level = ex & 8 ? NSFloatingWindowLevel : o->owner ? NSModalPanelWindowLevel - 5 : NSNormalWindowLevel; if (!cap) o->win.hasShadow = YES; W64Del *d = [W64Del new]; d->w = o; o->win.delegate = d; g_app = 1; } }); }
+        o->win = [[W64Win alloc] initWithContentRect:NSMakeRect(x * g_modek + g_modex, sf.size.height - y * g_modek - h - g_modey, w, h) styleMask:mask backing:NSBackingStoreBuffered defer:NO]; W64View *v = [[W64View alloc] initWithFrame:NSMakeRect(0, 0, w, h)]; v.wantsLayer = YES; v.layer.contentsGravity = kCAGravityTopLeft; v.layer.contentsScale = 1; v.layer.geometryFlipped = NO; o->win.contentView = v; o->win.releasedWhenClosed = NO; o->win.acceptsMouseMovedEvents = YES; o->win.title = o->t16 ? ns(o->t16) : @""; if (o->owner || (style & 0x80000000 && !cap)) o->win.level = ex & 8 ? NSFloatingWindowLevel : o->owner ? NSModalPanelWindowLevel - 5 : NSNormalWindowLevel; if (!cap) o->win.hasShadow = YES; W64Del *d = [W64Del new]; d->w = o; o->win.delegate = d; g_app = 1; } }); }
 static w64win *mkwin(const void *cn, int ansi, const void *title, uint32_t ex, uint32_t style, int x, int y, int w, int h, w64win *par, void *menu, void *inst, void *param) { wcls *c = findc(cn, ansi); if (!c) { char b[256]; cname(cn, ansi, b); fprintf(stderr, "win: no class %s\n", b); return 0; } int msgonly = par == (w64win *)-3; w64win *pw = msgonly ? 0 : W(par); int child = (style & 0x40000000) && pw; 
     w64win *o = calloc(1, sizeof *o); o->magic = 0x57363457; o->proc = c->p; o->cs = c->style; o->br = c->br; o->klass = (int)(c - g_wc); o->inst = inst; o->ansi = c->ansi; o->nx = c->extra; o->xb = calloc(1, c->extra + 64); snprintf(o->cls, 64, "%s", c->n); o->tid = self(); o->msgonly = msgonly; o->style = style & ~0x10000000; o->ex = ex; o->sbon[0] = !!(style & 0x100000); o->sbon[1] = !!(style & 0x200000); o->sb[0].max = o->sb[1].max = 100;
     if (title && (uint64_t)title > 0x10000) o->t16 = ansi ? w16(title) : wdup(title); if (child) o->id = (uint64_t)menu; int defd = 0; if (x == (int)0x80000000) { x = child ? 0 : 60; y = child ? 0 : 60; } if (w == (int)0x80000000) { w = child ? 0 : 1280; h = child ? 0 : 720; defd = 1; } if (!child && !msgonly && (w <= 0 || h <= 0)) { if (w <= 0) w = style & 0x80000000 || pw ? 1 : 1280; if (h <= 0) h = style & 0x80000000 || pw ? 1 : 720; } if (w < 0) w = 0; if (h < 0) h = 0; o->rx = x; o->ry = y; o->rw = w; o->rh = h; o->owner = child ? 0 : pw ? top(pw) : 0;
@@ -215,7 +259,7 @@ U(GetClassLongW, uint32_t, void *w, int i) { return (uint32_t)gcl(W(w), i); }
 U(GetClassLongA, uint32_t, void *w, int i) { return (uint32_t)gcl(W(w), i); }
 U(SetClassLongW, uint32_t, void *w, int i, int v) { return (uint32_t)scl(W(w), i, v); }
 U(GetParent, void *, void *h) { w64win *w = W(h); return w ? w->parent ? w->parent : w->owner : 0; }
-U(SetParent, void *, void *h, void *p) { w64win *w = W(h), *n = W(p); if (!w) return 0; w64win *o = w->parent; if (o == n) return o; if (o) { if (shown(w)) under(w); w64win **q = &o->kid; while (*q && *q != w) q = &(*q)->next; if (*q) *q = w->next; } else if (w->win) { on_main(^{ [w->win orderOut:nil]; }); w64_surface_gone(w); } w->parent = n; w->next = 0; if (n) { w->next = n->kid; n->kid = w; if (w->shown) w->style |= 0x10000000; invalall(w); } else { on_main(^{ if (!w->win) { w->win = [[W64Win alloc] initWithContentRect:NSMakeRect(100, 100, w->rw ? w->rw : 1, w->rh ? w->rh : 1) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO]; W64View *v = [[W64View alloc] initWithFrame:NSZeroRect]; v.wantsLayer = YES; v.layer.contentsGravity = kCAGravityTopLeft; w->win.contentView = v; w->win.releasedWhenClosed = NO; w->win.acceptsMouseMovedEvents = YES; W64Del *d = [W64Del new]; d->w = w; w->win.delegate = d; } }); w->shown = 0; } return o; }
+U(SetParent, void *, void *h, void *p) { w64win *w = W(h), *n = W(p); if (!w) return 0; w64win *o = w->parent; if (o == n) return o; if (o) { if (shown(w)) under(w); w64win **q = &o->kid; while (*q && *q != w) q = &(*q)->next; if (*q) *q = w->next; } else if (w->win) { on_main(^{ [w->win orderOut:nil]; }); w64_surface_gone(w); } w->parent = n; w->next = 0; if (n) { w->next = n->kid; n->kid = w; if (w->shown) w->style |= 0x10000000; invalall(w); } else { on_main(^{ if (!w->win) { w->win = [[W64Win alloc] initWithContentRect:NSMakeRect(100, 100, w->rw ? w->rw : 1, w->rh ? w->rh : 1) styleMask:NSWindowStyleMaskBorderless backing:NSBackingStoreBuffered defer:NO]; W64View *v = [[W64View alloc] initWithFrame:NSZeroRect]; v.wantsLayer = YES; v.layer.contentsGravity = kCAGravityTopLeft; v.layer.contentsScale = 1; w->win.contentView = v; w->win.releasedWhenClosed = NO; w->win.acceptsMouseMovedEvents = YES; W64Del *d = [W64Del new]; d->w = w; w->win.delegate = d; } }); w->shown = 0; } return o; }
 U(GetAncestor, void *, void *h, uint32_t f) { if (FWL(h)) return f == 1 ? 0 : h; w64win *w = W(h); if (!w) return 0; if (f == 1) return w->parent; w = top(w); if (f == 3) while (W(w->owner)) w = w->owner; return w; }
 U(IsChild, int, void *a, void *b) { w64win *p = W(a), *w = W(b); if (!p || !w) return 0; for (w = w->parent; w; w = w->parent) if (w == p) return 1; return 0; }
 U(GetWindow, void *, void *h, uint32_t c) { w64win *w = W(h); if (!w) return 0; switch (c) { case 5: return w->kid; case 2: return w->next; case 4: return w->owner; case 3: if (w->parent) { w64win *k = w->parent->kid, *p = 0; for (; k && k != w; k = k->next) p = k; return p; } return 0; case 0: return w->parent ? w->parent->kid : w; case 1: { if (!w->parent) return w; w64win *k = w; while (k->next) k = k->next; return k; } } return 0; }
@@ -284,7 +328,7 @@ static int nchit(w64win *w, int x, int y) { int a, b, l, t, r, bb; wo(w, &a, &b)
 static void setcur(w64win *w, int ht, uint32_t m) { wsend(w, 0x20, (uint64_t)w, ht | (int64_t)m << 16); }
 static struct { w64win *w; } g_leave;
 /* turns a queued top-window mouse or key message into the one the program sees; 0 = swallowed */
-static int fix(msg64 *o) { w64win *t = o->h; if (o->m == 0x7fe1) { if (!W(t)) return 0; int32_t r[4] = {(int32_t)(o->w >> 32), (int32_t)o->w, (int32_t)(o->l >> 32), (int32_t)o->l}; int ow = t->rw, oh = t->rh, ox = t->rx, oy = t->ry; t->rx = r[0]; t->ry = r[1]; t->rw = r[2]; t->rh = r[3]; if (ow != r[2] || oh != r[3] || ox != r[0] || oy != r[1]) sized(t, ow, oh, ox != r[0] || oy != r[1]); return 0; }
+static int fix(msg64 *o) { w64win *t = o->h; if (o->m == 0x7fe1) { if (!W(t) || (g_modew && t == g_modewin)) return 0;   /* sent before the mode was set: its size is the mode's now */ int32_t r[4] = {(int32_t)(o->w >> 32), (int32_t)o->w, (int32_t)(o->l >> 32), (int32_t)o->l}; int ow = t->rw, oh = t->rh, ox = t->rx, oy = t->ry; t->rx = r[0]; t->ry = r[1]; t->rw = r[2]; t->rh = r[3]; if (ow != r[2] || oh != r[3] || ox != r[0] || oy != r[1]) sized(t, ow, oh, ox != r[0] || oy != r[1]); return 0; }
     if (o->m == 0x7fe0) { if (!W(t)) return 0; if (!usable(t)) { for (int i = 0; i < g_nw; i++) if (g_w[i] && g_w[i]->owner == t && g_w[i]->shown && usable(g_w[i])) { activate(g_w[i]); break; } return 0; } wsend(t, 0x1c, 1, 0); wsend(t, 0x86, 1, 0); wsend(t, 6, 1, 0); if (!W(g_focus) || top(g_focus) != t) { w64win *f = W(t->lastf); if (!f || top(f) != t || !usable(f)) f = t; setfocus(f); } return 0; }
     if (!o->h || !W(o->h)) return o->h == 0; if (o->m >= 0x100 && o->m <= 0x108) { if (!t->parent && W(g_focus) && o->m <= 0x105 && top(g_focus) == t && g_focus->tid == self()) o->h = g_focus; if (!usable(o->h)) return 0; return 1; }
     if (o->m < 0x200 || o->m > 0x20e || t->parent) return 1; int big = o->m == 0x20a || o->m == 0x20e; int x = (int16_t)o->l, y = (int16_t)(o->l >> 16); w64win *c = W(g_cap); w64win *k = c && top(c) == t ? c : c ? c : (t->kid ? kidat(t, x, y) : t); if (!usable(k)) { if (o->m == 0x201 && !usable(top(k))) for (int i = 0; i < g_nw; i++) if (g_w[i] && g_w[i]->owner == top(k) && g_w[i]->shown && usable(g_w[i])) { w64win *z = g_w[i]; on_main(^{ [z->win makeKeyAndOrderFront:nil]; }); } return 0; } int ht = c ? 1 : nchit(k, x, y); int sx = x + t->rx, sy = y + t->ry;

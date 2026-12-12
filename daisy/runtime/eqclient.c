@@ -1,16 +1,24 @@
-/* What only EverQuest's 2001 client (eqgame.exe, 21 August 2001) needs: its own pointer kept under the Mac's.
+/* What only EverQuest's 2001 client (eqgame.exe, 21 August 2001) needs. Addresses are from the decompiled client.
 
-   The game keeps its pointer's position and adds DirectInput's motion to it. Shown in a window on the Mac, that pointer
-   and the real one start apart and drift. So the motion reported is the way from where the game's pointer is to where
-   the Mac's is, and the two are always in one place. With the right button held (looking around) the motion is the
-   mouse's own. Addresses are from the decompiled client: 004eb36e reads the mouse. */
+   1. Its own pointer kept under the Mac's. The game keeps its pointer's position and adds DirectInput's motion to it.
+      Shown in a window on the Mac, that pointer and the real one start apart and drift. So the motion reported is the
+      way from where the game's pointer is to where the Mac's is, and the two are always in one place. With the right
+      button held (looking around) the motion is the mouse's own. 004eb36e reads the mouse.
+
+   2. The Mac's resolutions. The client knows five sizes by number: 640x480 (0, also every page outside the world), then
+      800x600, 1024x768, 1280x1024 and 1600x1200, as constants in its code. Those constants are read from pe2_imm[]
+      instead (runtime/imm, pe2mac/lift_a64.py), and modes 1-4 become sizes macOS has for this screen. Everything else
+      in the client asks for the width and height of the moment. */
 #include "pe2.h"
+#include <CoreGraphics/CoreGraphics.h>
 
 static uint32_t rd(uint32_t a) { uint32_t v; memcpy(&v, P(a), 4); return v; }
 static int client(void) {
     static int ok = -1; if (ok >= 0) return ok; ok = 0; if (strcasecmp(pe2_program_exe, "eqgame.exe")) return 0;
     uint32_t pe = rd(0x400000 + 0x3c); ok = pe < 0x1000 && rd(0x400000 + pe + 8) == 0x3b82e996u; return ok;
 }
+
+/* ---------------- the pointer ---------------- */
 int pe2_eq_mouse(int32_t *dx, int32_t *dy) {
 #ifdef PE2_GUI32
     int w64_mode_pointer(int *x, int *y); int x, y; if (!client() || !w64_mode_pointer(&x, &y)) return 0;
@@ -23,4 +31,90 @@ int pe2_eq_mouse(int32_t *dx, int32_t *dy) {
 #else
     (void)dx; (void)dy; return 0;
 #endif
+}
+
+/* ---------------- the resolutions ---------------- */
+/* for each mode: width, height; where a 640x480 page starts (x, y) and the addresses of the same two as floats; where
+   the frame rate is shown. The client's own values until pe2_eq_start */
+uint32_t pe2_imm[33] = {
+    800, 600, 80, 60, 0x534618, 0x53518c, 0x1d6, 0x167,       1024, 768, 192, 144, 0x535188, 0x535184, 0x246, 0x1bb,
+    1280, 1024, 320, 272, 0x535180, 0x53517c, 0x2c6, 0x23b,   1600, 1200, 480, 360, 0x535178, 0x535174, 0x366, 0x293,
+    0x6e4da8 /* where the player's character is found: the resolution button stops at 1024x768 for one without staff privileges */ };
+static int g_mac;   /* 1: modes 1-4 are the Mac's */
+/* the extra sizes DirectDraw's EnumDisplayModes lists */
+int pe2_eq_mode(int i, int *w, int *h) { if (!g_mac || i < 0 || i > 3) return 0; *w = (int)pe2_imm[i * 8]; *h = (int)pe2_imm[i * 8 + 1]; return 1; }
+
+typedef struct { int w, h; } size2;
+static int ini_get(const char *sec, const char *key, const char *def, char *out, int n) {
+    static pe2_fn f; if (!f) f = pe2_native_fn("kernel32.dll", "GetPrivateProfileStringA"); *out = 0; if (!f) return 0;
+    char *s = lo_strdup(sec), *k = lo_strdup(key), *d = lo_strdup(def), *p = lo_strdup(".\\eqclient.ini"), *o = lo_alloc((uint32_t)n, 1);
+    uint32_t a[6] = {A32(s), A32(k), A32(d), A32(o), (uint32_t)n, A32(p)}; f(a); snprintf(out, (size_t)n, "%s", o);
+    lo_free(s); lo_free(k); lo_free(d); lo_free(p); lo_free(o); return *out != 0;
+}
+static void ini_put(const char *sec, const char *key, int v) {
+    static pe2_fn f; if (!f) f = pe2_native_fn("kernel32.dll", "WritePrivateProfileStringA"); if (!f) return; char b[16]; snprintf(b, sizeof b, "%d", v);
+    char *s = lo_strdup(sec), *k = lo_strdup(key), *d = lo_strdup(b), *p = lo_strdup(".\\eqclient.ini");
+    uint32_t a[4] = {A32(s), A32(k), A32(d), A32(p)}; f(a); lo_free(s); lo_free(k); lo_free(d); lo_free(p);
+}
+static int usable(size2 s) { return s.w > 700 && s.h >= 480 && s.w <= 8192 && s.h <= 8192; }
+/* The screen's own pixels without the strip beside the camera, then three smaller sizes of the same shape, each the one
+   macOS has nearest to a share of that width. On a Retina screen mode 2 is the size macOS itself runs at (half). */
+static int mac_sizes(size2 *o) {
+    CGDirectDisplayID d = CGMainDisplayID(); const void *k[1] = {kCGDisplayShowDuplicateLowResolutionModes}, *v[1] = {kCFBooleanTrue};
+    CFDictionaryRef opt = CFDictionaryCreate(0, k, v, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFArrayRef ms = CGDisplayCopyAllDisplayModes(d, opt); CFRelease(opt); if (!ms) return 0;
+    size2 all[256]; int n = 0; size2 nat = {0, 0}, top = {0, 0};
+    for (CFIndex i = 0; i < CFArrayGetCount(ms) && n < 256; i++) {
+        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(ms, i); size2 s = {(int)CGDisplayModeGetWidth(m), (int)CGDisplayModeGetHeight(m)};
+        if (!CGDisplayModeIsUsableForDesktopGUI(m) || !usable(s)) continue; all[n++] = s;
+        if (CGDisplayModeGetIOFlags(m) & 0x02000000 /* kDisplayModeNativeFlag */ && (int)CGDisplayModeGetPixelWidth(m) >= nat.w) { nat.w = (int)CGDisplayModeGetPixelWidth(m); nat.h = (int)CGDisplayModeGetPixelHeight(m) > nat.h ? (int)CGDisplayModeGetPixelHeight(m) : nat.h; }
+    }
+    CFRelease(ms); if (!usable(nat)) { for (int i = 0; i < n; i++) if (all[i].w >= nat.w) nat = all[i]; } if (!usable(nat)) return 0;
+    double notch = 0; extern double w64_notch(void); notch = w64_notch();   /* the share of the screen's height beside the camera */
+    int room = (int)(nat.h * (1 - notch)); top = (size2){nat.w, 0};
+    for (int i = 0; i < n; i++) if (all[i].w == nat.w && all[i].h <= room && all[i].h > top.h) top.h = all[i].h;
+    if (top.h < room * 9 / 10) top.h = room & ~1;
+    static const double hi[3] = {.42, .5, .68}, lo[3] = {.53, .67, .83}; const double *share = nat.w > 2200 ? hi : lo, shape = (double)top.w / top.h;
+    for (int t = 0; t < 3; t++) {
+        double want = share[t] * top.w, best = .07 * top.w; size2 s = {(int)(want / 8 + .5) * 8, 0}; s.h = (int)(s.w / shape / 2 + .5) * 2;
+        for (int i = 0; i < n; i++) { double r = (double)all[i].w / all[i].h / shape, off = all[i].w > want ? all[i].w - want : want - all[i].w; if (r > .985 && r < 1.015 && off < best && all[i].w < top.w && (!t || all[i].w > o[t - 1].w)) { best = off; s = all[i]; } }
+        o[t] = s;
+    }
+    o[3] = top; return 1;
+}
+/* Where the windows of the main screen start at a size that has no layout saved yet: the client's own layout for 1024x768
+   (or the player's, if saved), each window as far from its nearest edge as there. */
+static void layout(const char *sec, size2 s) {
+    static const struct { const char *n; int x, y, w, h; } win[] = {
+        {"PlayerWin", 915, 8, 95, 70}, {"PartyWin", 905, 108, 115, 110}, {"TargetWin", 905, 218, 115, 34}, {"HotButtonWin", 6, 595, 92, 236}, {"SpellsWin", 2, 27, 40, 216},
+        {"ChatWin", 190, 586, 636, 149}, {"AffectWin", 892, 547, 128, 218}, {"MainMenuWin", 900, 550, 110, 200}, {"ItemDataWin", 312, 309, 0, 0}, {"InventoryWin", 262, 30, 0, 0}, {"TrackWin", 140, 10, 0, 0} };
+    char b[64], k[40]; if (ini_get(sec, "PlayerWinX", "", b, sizeof b)) return;
+    for (int i = 0; i < (int)(sizeof win / sizeof *win); i++) {
+        int v[4] = {win[i].x, win[i].y, win[i].w, win[i].h}, had[4];
+        for (int j = 0; j < 4; j++) { snprintf(k, sizeof k, "%s%c", win[i].n, "XYWH"[j]); had[j] = ini_get("Windows1024", k, "", b, sizeof b); if (had[j]) v[j] = atoi(b); }
+        int w = v[2], h = v[3], cx = v[0] + w / 2, cy = v[1] + h / 2;
+        int x = cx < 1024 / 3 ? v[0] : cx > 1024 * 2 / 3 ? s.w - (1024 - v[0]) : v[0] + (s.w - 1024) / 2;
+        int y = cy < 768 / 3 ? v[1] : cy > 768 * 3 / 5 ? s.h - (768 - v[1]) : v[1] + (s.h - 768) / 2;
+        snprintf(k, sizeof k, "%sX", win[i].n); ini_put(sec, k, x < 0 ? 0 : x); snprintf(k, sizeof k, "%sY", win[i].n); ini_put(sec, k, y < 0 ? 0 : y);
+        if (had[2]) { snprintf(k, sizeof k, "%sW", win[i].n); ini_put(sec, k, w); } if (had[3]) { snprintf(k, sizeof k, "%sH", win[i].n); ini_put(sec, k, h); }
+    }
+}
+/* before the client's first instruction */
+void pe2_eq_start(void) {
+    if (!client()) return; char b[200]; size2 s[4];
+    /* eqclient.ini, [Defaults]: MacResolutions=FALSE keeps the 2001 sizes; MacResolutions=1280x800,1512x945,... names them */
+    if (ini_get("Defaults", "MacResolutions", "", b, sizeof b) && (b[0] == 'F' || b[0] == 'f' || !strcmp(b, "0"))) return;
+    if (sscanf(b, "%dx%d,%dx%d,%dx%d,%dx%d", &s[0].w, &s[0].h, &s[1].w, &s[1].h, &s[2].w, &s[2].h, &s[3].w, &s[3].h) != 8 && !mac_sizes(s)) return;
+    for (int i = 0; i < 4; i++) { if (!usable(s[i]) || (i && s[i].w <= s[i - 1].w)) { fprintf(stderr, "eq: resolution %dx%d is not usable: the client keeps its own\n", s[i].w, s[i].h); return; } }
+    float *f = lo_alloc(32, 1);
+    /* text in the client, each with room for 11 characters: what Options shows, and the section a layout is saved in */
+    static const uint32_t label[4] = {0x559d7c, 0x559d70, 0x559d64, 0x559d58}, section[4] = {0x55a7d8, 0x55a7cc, 0x55a7c0, 0x55a7b4};
+    for (int i = 0; i < 4; i++) {
+        uint32_t *e = pe2_imm + i * 8; int x = (s[i].w - 640) / 2, y = (s[i].h - 480) / 2; f[i * 2] = (float)x; f[i * 2 + 1] = (float)y;
+        e[0] = (uint32_t)s[i].w; e[1] = (uint32_t)s[i].h; e[2] = (uint32_t)x; e[3] = (uint32_t)y; e[4] = A32(f + i * 2); e[5] = A32(f + i * 2 + 1); e[6] = (uint32_t)x + 390; e[7] = (uint32_t)y + 299;
+        char t[12]; snprintf(t, sizeof t, "%d x %d", s[i].w, s[i].h); memcpy(P(label[i]), t, 12); snprintf(t, sizeof t, "UI%dx%d", s[i].w, s[i].h); memcpy(P(section[i]), t, 12); layout(t, s[i]);
+    }
+    /* every character may have all sizes: that one check is shown a stand-in that has the privilege (004197b2: byte 0xae0, bit 1) */
+    uint8_t *who = lo_alloc(0xae4, 1); who[0xae0] = 2; uint32_t *at = lo_alloc(4, 1); *at = A32(who); pe2_imm[32] = A32(at);
+    g_mac = 1; fprintf(stderr, "eq: resolutions 640x480 %dx%d %dx%d %dx%d %dx%d\n", s[0].w, s[0].h, s[1].w, s[1].h, s[2].w, s[2].h, s[3].w, s[3].h);
 }

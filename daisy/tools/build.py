@@ -47,7 +47,8 @@ def one_a64(job):
     o, d = out + '.a64.o', out + '.a64'
     lf = os.path.join(HERE, 'pe2mac', 'lift_a64.py')
     newest = max(os.path.getmtime(lf), os.path.getmtime(os.path.join(HERE, 'pe2mac', 'rewrite.py')),
-                 os.path.getmtime(os.path.join(HERE, 'runtime', 'arm64', 'x86cpu.h')), os.path.getmtime(path))
+                 os.path.getmtime(os.path.join(HERE, 'runtime', 'arm64', 'x86cpu.h')), os.path.getmtime(path),
+                 *(os.path.getmtime(os.path.join(HERE, 'runtime', 'imm', f)) for f in os.listdir(os.path.join(HERE, 'runtime', 'imm'))))
     if os.path.exists(o) and os.path.exists(d + '.base') and open(d + '.base').read() == hex(base) + ORDER and os.path.getmtime(o) > newest:
         return f'{os.path.basename(path)}: up to date (arm64)'
     if os.path.exists(o): os.remove(o)          # a stale object from an older lift must not be linked

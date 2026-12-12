@@ -71,12 +71,19 @@ static int ft_adv(gobj *o, CGGlyph g) {
     if (!o->ftf) return -1; if (!o->fadv) { int16_t *t = malloc(65536 * 2); for (int i = 0; i < 65536; i++) t[i] = -1; o->fadv = t; }
     if (o->fadv[g] < 0) { pthread_mutex_lock(&g_ftm); FT_GlyphSlot s = ft_glyph(o, g, 0); o->fadv[g] = s ? (int16_t)(s->advance.x >> 6) : (int16_t)lround(CTFontGetAdvancesForGlyphs(o->ct, kCTFontOrientationHorizontal, &g, NULL, 1)); pthread_mutex_unlock(&g_ftm); } return o->fadv[g];
 }
+/* a glyph's black and white picture, kept once made: a game draws the same lines of text every frame, and shaping a
+   letter by the font's own program takes far longer than drawing it */
+typedef struct { int left, top, w, rows, pitch; uint8_t b[]; } ftg;
+static const ftg *ft_pic(gobj *o, CGGlyph g) {   /* called with g_ftm held */
+    if (!o->fgl && !(o->fgl = calloc(65536, sizeof *o->fgl))) return 0; if (o->fgl[g]) return o->fgl[g];
+    FT_GlyphSlot s = ft_glyph(o, g, 1); if (!s) return 0; int p = abs(s->bitmap.pitch), n = (int)s->bitmap.rows * p; ftg *r = calloc(1, sizeof *r + (size_t)n); if (!r) return 0;
+    r->left = s->bitmap_left; r->top = s->bitmap_top; r->w = (int)s->bitmap.width; r->rows = (int)s->bitmap.rows; r->pitch = p; if (n) memcpy(r->b, s->bitmap.buffer, (size_t)n); return o->fgl[g] = r;
+}
 /* one glyph in the text colour: its runs of pixels, through the same fill that clips everything else */
 static void ft_draw(gdc *d, gobj *o, CGGlyph g, int x, int base, const int32_t *clip) {
-    pthread_mutex_lock(&g_ftm); FT_GlyphSlot s = ft_glyph(o, g, 1); gobj ink = {2}; ink.color = d->text;
-    if (s) for (int j = 0; j < (int)s->bitmap.rows; j++) { const uint8_t *r = s->bitmap.buffer + j * s->bitmap.pitch; int y = base - s->bitmap_top + j; if (clip && (y < clip[1] || y >= clip[3])) continue;
-        for (int i = 0, w = (int)s->bitmap.width; i < w; i++) if (r[i >> 3] & (0x80 >> (i & 7))) { int e = i + 1; while (e < w && r[e >> 3] & (0x80 >> (e & 7))) e++; int a = x + s->bitmap_left + i, b = x + s->bitmap_left + e; if (clip) { if (a < clip[0]) a = clip[0]; if (b > clip[2]) b = clip[2]; } if (b > a) w64_rop_fill(d, a, y, b - a, 1, &ink, 0xf00021); i = e; } }
-    pthread_mutex_unlock(&g_ftm);
+    pthread_mutex_lock(&g_ftm); const ftg *s = ft_pic(o, g); pthread_mutex_unlock(&g_ftm); gobj ink = {2}; ink.color = d->text;
+    if (s) for (int j = 0; j < s->rows; j++) { const uint8_t *r = s->b + j * s->pitch; int y = base - s->top + j; if (clip && (y < clip[1] || y >= clip[3])) continue;
+        for (int i = 0, w = s->w; i < w; i++) if (r[i >> 3] & (0x80 >> (i & 7))) { int e = i + 1; while (e < w && r[e >> 3] & (0x80 >> (e & 7))) e++; int a = x + s->left + i, b = x + s->left + e; if (clip) { if (a < clip[0]) a = clip[0]; if (b > clip[2]) b = clip[2]; } if (b > a) w64_rop_fill(d, a, y, b - a, 1, &ink, 0xf00021); i = e; } }
 }
 #else
 static int ft_adv(gobj *o, CGGlyph g) { (void)o; (void)g; return -1; }

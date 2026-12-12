@@ -944,6 +944,7 @@ void pe2_run(const char *exe) {
     pe2_exe_base = r->desc->base;                   /* GetModuleHandle(NULL) is used while DLLs initialize */
     uint32_t base = load_module(exe);
     module *m = mod_by_base(base);
+    void pe2_eq_start(void); pe2_eq_start();        /* runtime/eqclient.c */
     int g = pe2_guest_enter();
     uint64_t rc = pe2_call_game(code_at(base + m->entry_rva), 0, 0, rd32(pe2_teb + TEB_STACKTOP) - 64,
                                 0, (uint64_t)(uintptr_t)pe2_teb);
@@ -955,6 +956,7 @@ void pe2_run(const char *exe) {
 /* the program's own module list (EnumProcessModules, GetModuleInformation): MinGW's libunwind finds each module's
    unwind tables through it, and with none listed every C++ exception went uncaught (Luanti: "terminating due to
    uncaught exception" on its first, normally caught, throw) */
+uint32_t pe2_modules_seen(void) { return g_nmods; }   /* grows with every library loaded for the first time */
 uint32_t pe2_module_bases(uint32_t *out, uint32_t max) {
     uint32_t n = 0; for (uint32_t i = 0; i < g_nmods; i++) if (g_mods[i].refs || !g_mods[i].is_dll) { if (n < max) out[n] = g_mods[i].base; n++; }
     return n;

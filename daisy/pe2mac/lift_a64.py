@@ -170,6 +170,7 @@ class Lifter:
         # store release, which is x86's order; nostack leaves accesses addressed only by the stack pointer plain (and
         # push/pop/call/ret); none is the weak arm64 order of before (single-threaded programs, measuring the cost)
         self.order = os.environ.get('DAISY_A64_ORDER', 'tso')
+        self.imm_table, self.imm_done = read_imm(rw.pe), set()
         if self.order not in ORDER_POLICIES:
             raise SystemExit(f'DAISY_A64_ORDER={self.order}: one of {", ".join(ORDER_POLICIES)}')
         self.unaligned = os.environ.get('DAISY_A64_UNALIGNED', '1') != '0'
@@ -1666,7 +1667,7 @@ class Lifter:
         # each file declares only the blocks it names: one header declaring every block was re-read by every file
         # (ScummVM: 3.7 million blocks, a 256 MB header, 3 GB and most of the time per file, about 4 hours in all)
         with open(os.path.join(outdir, f'{prefix}.h'), 'w') as f:
-            f.write(gen + '#pragma once\n' + g64 + '#include "x86cpu.h"\n' + (KEEP_HELPERS if self.precise else ''))
+            f.write(gen + '#pragma once\n' + g64 + '#include "x86cpu.h"\n' + ('extern uint32_t pe2_imm[];\n' if self.imm_table else '') + (KEEP_HELPERS if self.precise else ''))
         def decls(names): return ''.join(f'__attribute__((visibility("hidden"))) void {n}(cpu_t *c);\n' for n in sorted(names))
         named = re.compile(r'\b' + re.escape(prefix) + r'_B[0-9a-f]+\b')
         files = []
@@ -1909,6 +1910,11 @@ class Lifter:
                 self.unimpl[f'{i.mnemonic}:{type(e).__name__}'].append(i.address)
                 self.vexmiss += opcode_byte(i) in (0xc4, 0xc5) and i.mnemonic not in VEX_UNOFFERED
                 lines, ends = stop, True
+            if rva in self.imm_table:
+                # a constant the runtime chooses (runtime/imm): its C takes the value from pe2_imm[] instead
+                v, k = self.imm_table[rva]; was = hx(v); n = sum(ln.count(was) for ln in lines)
+                if n != 1: raise SystemExit(f'imm: {i.address:#x} {i.mnemonic} {i.op_str}: {was} occurs {n} times')
+                lines = [ln.replace(was, f'pe2_imm[{k}]') for ln in lines]; self.imm_done.add(rva)
             out += ['    ' + ln for ln in lines]
             if ends:
                 break
@@ -2751,6 +2757,22 @@ _arith()
 
 
 
+IMM_NAMES = 'whxypqab'
+def read_imm(pe):
+    """runtime/imm/<link time>.txt: {rva: (constant, entry of pe2_imm[])} for the one build of a module it was made from
+    (the file's addresses are those of the module's own image base). Entry "w3" is mode 3's width: eight names for each
+    of four modes."""
+    try: h = struct.unpack_from('<I', pe.b, 0x3c)[0]; ts, own = struct.unpack_from('<I', pe.b, h + 8)[0], struct.unpack_from('<I', pe.b, h + 24 + 28)[0]
+    except (struct.error, AttributeError): return {}
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'runtime', 'imm', f'{ts:08x}.txt')
+    if not os.path.exists(p): return {}
+    t = {}
+    for ln in open(p):
+        f = ln.split('#')[0].split()
+        if f: t[int(f[0], 16) - own] = (int(f[1], 16), 31 + int(f[2][1:]) if f[2][0] == 's' else (int(f[2][1:]) - 1) * 8 + IMM_NAMES.index(f[2][0]))   # s1: the first after the modes'
+    return t
+
+
 def lift(path, prefix, outdir, base=None):
     with open(path, 'rb') as f:
         b = f.read(4096)
@@ -2785,6 +2807,9 @@ def main():
         bad += len(v)
     for k, v in sorted(lf.unimpl.items(), key=lambda kv: -len(kv[1])):
         print(f'  UNLIFTED {k}: {len(v)} e.g. ' + ' '.join(f'{x:#x}' for x in v[:6]))
+    if lf.imm_table:
+        print(f'  constants from the runtime: {len(lf.imm_done)} of {len(lf.imm_table)}')
+        if set(lf.imm_table) - lf.imm_done: raise SystemExit('imm: not lifted: ' + ' '.join(f'{x:#x}' for x in sorted(set(lf.imm_table) - lf.imm_done)))
     print(f'  problems total: {bad}, unlifted instructions: {sum(len(v) for v in lf.unimpl.values())}')
 
 

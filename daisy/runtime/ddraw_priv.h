@@ -33,7 +33,8 @@ typedef struct dddev {
     ddobj o; uint32_t hwnd, coop; int mw, mh, mbpp, mode_set;
     ddsurf *primary;
     /* showing frames */
-    CALayer *ly; NSView *view; IOSurfaceRef ring[3]; int rw, rh, rcur; uint64_t last_show; int dirty;
+    CALayer *ly; NSView *view; IOSurfaceRef ring[3]; void *ringtex[3]; int rw, rh, rcur;   /* ringtex: id<MTLTexture> over a ring surface (d3d7.m) */
+    uint64_t last_show; int dirty;
     dispatch_source_t timer; pthread_mutex_t mu;
 } dddev;
 
@@ -52,4 +53,5 @@ uint32_t dd_px_to_bgra(const ddsurf *s, uint32_t v);  /* a pixel as 0xAARRGGBB, 
 /* d3d7.m */
 uint32_t d3d7_interface(dddev *d);                    /* IDirect3D7, a reference added */
 void     d3d7_finish(void);                           /* wait for all drawing: before the CPU touches a target's pixels */
+int      d3d7_copy(ddsurf *s, IOSurfaceRef to, void **tex);   /* have the GPU draw a target into a picture for the screen, as the last thing before d3d7_finish; 0: it cannot */
 void     d3d7_forget(ddsurf *s);                      /* a surface's pixels are going away */

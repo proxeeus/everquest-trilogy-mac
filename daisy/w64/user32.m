@@ -43,9 +43,11 @@ static void wake_main(void) { if (pthread_main_np() == 1) return; CFRunLoopWakeU
 static void wake_for(uint32_t tid) { if (!tid || tid == g_main_tid) wake_main(); }
 static void postt(uint32_t tid, w64win *w, uint32_t m, uint64_t wp, int64_t lp) { wake_for(tid); pthread_mutex_lock(&g_m); if (g_qw - g_qr < 4096) { g_qt[g_qw % 4096] = tid; msg64 *x = &g_q[g_qw++ % 4096]; x->h = w; x->m = m; x->w = wp; x->l = lp; x->t = (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000); x->x = (int)g_mx; x->y = (int)g_my; } else fprintf(stderr, "user32: message queue full\n"); pthread_cond_broadcast(&g_qc); pthread_mutex_unlock(&g_m); void w64_wake(void); w64_wake(); }
 /* A display mode set by a full-screen DirectDraw game: the program's desktop is g_modew x g_modeh from then on, and is
-   shown as one window on the Mac's own desktop, at g_modex, g_modey. Window positions and the pointer are the
-   program's; only what goes to Cocoa, or comes from it, is moved. */
-static int g_modex, g_modey, g_modew, g_modeh; static w64win *g_modewin;
+   shown as one window on the Mac's own desktop, its picture at g_modex, g_modey with g_modek points to a pixel. Window
+   positions and the pointer are the program's; only what goes to Cocoa, or comes from it, is moved and scaled. */
+static int g_modew, g_modeh; static double g_modex, g_modey, g_modek = 1; static w64win *g_modewin;
+static double mode_px(double v, int n) { v /= g_modek; return v < 0 ? 0 : v > n - 1 ? n - 1 : v; }
+static void mode_place(void), mode_layout(void);   /* win.h */
 static void post(w64win *w, uint32_t m, uint64_t wp, int64_t lp) { if (w && m == 0x200) { pthread_mutex_lock(&g_m); for (uint32_t i = g_qr; i != g_qw; i++) { msg64 *x = &g_q[i % 4096]; if (x->h == w && x->m == m && (i + 1 == g_qw)) { x->w = wp; x->l = lp; x->x = (int)g_mx; x->y = (int)g_my; pthread_mutex_unlock(&g_m); return; } } pthread_mutex_unlock(&g_m); } postt(w ? w->tid : self(), w, m, wp, lp); }
 static int quit_take(uint32_t me, int rm, int *code); W64_LINK WINAPI64 void w_user32_PostQuitMessage(int c);
 /* a message sent to another thread's window runs on that thread, when it next looks at its messages */
@@ -79,12 +81,16 @@ static int w64_mode_blank(NSView *v) { return g_modew && g_hide && alive(g_modew
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 - (void)keyDown:(NSEvent *)e {}
+/* a window's picture is one pixel to a point, whatever the screen: on Retina AppKit would show it at half its size */
+- (void)viewDidChangeBackingProperties { [super viewDidChangeBackingProperties]; self.layer.contentsScale = 1; self.layer.magnificationFilter = kCAFilterNearest; }
 - (void)resetCursorRects { int blank = w64_mode_blank(self); if (blank) [self addCursorRect:self.bounds cursor:w64_blank_cursor()]; else [super resetCursorRects]; }
 @end
 @interface W64Win : NSWindow @end
 @implementation W64Win
 - (BOOL)canBecomeKeyWindow { return YES; }
 - (BOOL)canBecomeMainWindow { return YES; }
+/* the green button and the menu's Enter Full Screen: the game's window covers the screen, with no new Space */
+- (void)toggleFullScreen:(id)s { if (!g_modew || !alive(g_modewin) || g_modewin->win != self) return; NSUserDefaults *d = NSUserDefaults.standardUserDefaults; [d setBool:![d boolForKey:@"FullScreen"] forKey:@"FullScreen"]; mode_layout(); }
 @end
 @interface W64Del : NSObject <NSWindowDelegate> { @public w64win *w; } @end
 @implementation W64Del
@@ -92,7 +98,7 @@ static int w64_mode_blank(NSView *v) { return g_modew && g_hide && alive(g_modew
 - (void)windowDidBecomeKey:(id)n { void w64_bar(w64win *); w64_bar(w); post(w, 0x7fe0, 0, 0); }
 - (void)quitw:(id)s { post(w, 0x10, 0, 0); }
 - (void)windowDidResignKey:(id)n { memset(g_key, 0, 256); post(w, 6, 0, 0); if (![NSApp isActive]) post(w, 0x1c, 0, 0); }
-- (void)moved { NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int x = c.origin.x - g_modex, y = w64_screen().height - c.origin.y - c.size.height - g_modey; if (w == g_modewin && g_modew) { g_modex += x; g_modey += y; x = y = 0; }   /* the player dragged the window: the desktop it stands for goes with it */ post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y, (int64_t)((uint64_t)(uint32_t)(int)c.size.width << 32 | (uint32_t)(int)c.size.height)); }
+- (void)moved { if (w == g_modewin && g_modew) { mode_place(); return; }   /* the player moved or sized the game's window: the desktop it stands for goes with it */ NSRect c = [w->win contentRectForFrameRect:w->win.frame]; int x = c.origin.x - g_modex, y = w64_screen().height - c.origin.y - c.size.height - g_modey; post(w, 0x7fe1, (uint64_t)(uint32_t)x << 32 | (uint32_t)y, (int64_t)((uint64_t)(uint32_t)(int)c.size.width << 32 | (uint32_t)(int)c.size.height)); }
 - (void)windowDidResize:(id)n { [self moved]; }
 - (void)windowDidMove:(id)n { [self moved]; }
 @end
@@ -147,6 +153,7 @@ static void events_until(double secs) {   /* Cocoa's events until one comes or s
     @autoreleasepool { autoclick(); mouse_watch(); NSEvent *e; NSDate *until = secs > 0 ? [NSDate dateWithTimeIntervalSinceNow:secs] : nil;
     while ((e = [NSApp nextEventMatchingMask:NSEventMaskAny untilDate:until inMode:NSDefaultRunLoopMode dequeue:YES])) { until = nil; w64win *w = of(e.window); if (!w && !(e.window && (NSEventMaskFromType(e.type) & W64_MOUSE_EVENTS))) w = g_focus; int fwd = 1;
         if (w) { NSPoint p = e.window == w->win ? e.locationInWindow : [w->win convertPointFromScreen:[NSEvent mouseLocation]]; double H = w->win.contentView.bounds.size.height;
+            if (w == g_modewin && g_modew) { NSPoint q = [w->win convertPointToScreen:p]; p.x = mode_px(q.x - g_modex, g_modew); p.y = g_modeh - 1 - mode_px(w64_screen().height - q.y - g_modey, g_modeh); H = g_modeh - 1; }
             switch (e.type) {
             case NSEventTypeKeyDown: { int cmd = (e.modifierFlags & NSEventModifierFlagCommand) != 0, desk = w->kid || w->menu || w->owner; if (cmd && desk && e.keyCode != 12 && e.keyCode != 4) { g_key[0x11] = 0x80; keyev(w, e.keyCode, 1, e.isARepeat); keyev(w, e.keyCode, 0, 0); fwd = 0; } else if (!cmd) { keyev(w, e.keyCode, 1, e.isARepeat); g_chars = e.characters.length ? [e.characters characterAtIndex:0] : 0; if (desk && g_chars >= 32 && g_chars < 0xf700 && g_chars != 127 && !(e.modifierFlags & NSEventModifierFlagControl)) g_typed[e.keyCode & 127] = (uint16_t)g_chars; else g_typed[e.keyCode & 127] = 0; fwd = 0; } break; }
             case NSEventTypeKeyUp: keyev(w, e.keyCode, 0, 0); fwd = 0; break;
@@ -218,9 +225,9 @@ U(GetAsyncKeyState, int16_t, int k) { pump(0); return g_key[k & 255] ? (int16_t)
 static uint8_t keyst(int k) { k &= 255; uint8_t v = g_key[k] & 0x80; if (k == 0x14) v |= ([NSEvent modifierFlags] & NSEventModifierFlagCapsLock) ? 1 : 0; else if (k == 0x90) v |= 1; else v |= g_tog[k] & 1; return v; }
 U(GetKeyState, int16_t, int k) { uint8_t v = keyst(k); return (int16_t)((v & 0x80 ? 0x8000 : 0) | (v & 1)); }
 U(GetKeyboardState, int, uint8_t *o) { for (int i = 0; i < 256; i++) o[i] = keyst(i); return 1; }
-U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } NSPoint m = [NSEvent mouseLocation]; p[0] = (int)m.x - g_modex; p[1] = (int)(w64_screen().height - m.y) - g_modey;
-    if (g_modew) { p[0] = p[0] < 0 ? 0 : p[0] >= g_modew ? g_modew - 1 : p[0]; p[1] = p[1] < 0 ? 0 : p[1] >= g_modeh ? g_modeh - 1 : p[1]; } return 1; }
-U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if (getenv("W64_TRACE") && n++ < 3) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (!g_owned) return 1; CGWarpMouseCursorPosition(CGPointMake(x + g_modex, y + g_modey)); return 1; }
+U(GetCursorPos, int, int32_t *p) { if (g_tcur_on) { p[0] = g_tcur[0]; p[1] = g_tcur[1]; return 1; } NSPoint m = [NSEvent mouseLocation]; p[0] = (int)m.x; p[1] = (int)(w64_screen().height - m.y);
+    if (g_modew) { p[0] = (int)mode_px(m.x - g_modex, g_modew); p[1] = (int)mode_px(w64_screen().height - m.y - g_modey, g_modeh); } return 1; }
+U(SetCursorPos, int, int x, int y) { if (g_tcur_on) { g_tcur[0] = x; g_tcur[1] = y; return 1; } { static int n; if (getenv("W64_TRACE") && n++ < 3) fprintf(stderr, "w64: SetCursorPos %d,%d owned %d\n", x, y, g_owned); } if (!g_owned) return 1; CGWarpMouseCursorPosition(CGPointMake(x * g_modek + g_modex, y * g_modek + g_modey)); return 1; }
 U(ShowCursor, int, int s) { static int c; c += s ? 1 : -1; int h = c < 0; if (h != g_hide) { g_hide = h; on_main(^{ mouse_apply(); }); } return c; }
 U(ClipCursor, int, const int32_t *r) { int k = r != 0; if (k != g_clip) { g_clip = k; on_main(^{ mouse_apply(); }); } return 1; }
 U(GetDesktopWindow, void *, void) { return &g_desk; }
@@ -228,7 +235,7 @@ U(GetDesktopWindow, void *, void) { return &g_desk; }
    (AdjustWindowRect adds nothing), so a program sizing its window from them gets the client size it asked for. Every
    other size was 0 too, and Qt sized its tray icon from SM_CXSMICON: a 0x0 icon, so the tray icon was never added. */
 U(GetSystemMetrics, int, int i) {
-    NSSize s = w64_screen();
+    NSSize s = NSMakeSize(CX1, CY1);
     switch (i) {
     case 0: case 16: case 78: return s.width;                         /* screen, full-screen client, virtual screen */
     case 1: case 17: case 79: return s.height;

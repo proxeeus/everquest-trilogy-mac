@@ -1,0 +1,19 @@
+# eqgfx_dx7.dll: constants of its code that are a screen size, read from pe2_imm[] (runtime/eqclient.c) instead.
+# address  constant  entry (w h: size of mode 1-4; x y: where a 640x480 page starts, p q: address of the same as a float;
+# a b: where the frame rate is shown)
+1004abe0 0x640 w4
+1004abe5 0x4b0 h4
+1004abec 0x500 w3
+1004abf1 0x400 h3
+1004abf8 0x400 w2
+1004abfd 0x300 h2
+1004ac04 0x320 w1
+1004ac09 0x258 h1
+1004acb9 0x640 w4
+1004acbe 0x4b0 h4
+1004acc5 0x500 w3
+1004acca 0x400 h3
+1004acd1 0x400 w2
+1004acd6 0x300 h2
+1004acdd 0x320 w1
+1004ace2 0x258 h1

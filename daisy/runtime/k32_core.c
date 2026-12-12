@@ -400,6 +400,9 @@ static wobj *thread_obj(uint32_t h) {
 static int real_suspend(void) {
     static int on; if (on) return 1;
     static const char *const rt[] = {"mono-2.0-bdwgc.dll", "mono-2.0-sgen.dll", "mono.dll"};
+    /* asked again only when a library has been loaded since: Miles' music timer suspends a thread hundreds of times a
+       second, and each look went through every Windows function's name */
+    static uint32_t seen; uint32_t pe2_modules_seen(void); uint32_t n = pe2_modules_seen() + 1; if (n == seen) return 0; seen = n;
     for (int i = 0; i < 3; i++) if (pe2_module_by_name(rt[i])) return on = 1;
     return 0;
 }
@@ -476,7 +479,16 @@ NATIVE(kernel32, GetCurrentThreadId, 0) { return *teb32(TEB_TID); }
 NATIVE(kernel32, GetThreadId, 1) { if (a[0] == 0xfffffffeu) return *teb32(TEB_TID); wobj *o = h_get(a[0], H_THREAD); return o && o->teb ? ((uint32_t *)o->teb)[TEB_TID / 4] : 0; }
 NATIVE(kernel32, GetCurrentProcess, 0) { return 0xffffffff; }
 NATIVE(kernel32, GetCurrentProcessId, 0) { return (uint32_t)getpid(); }
-NATIVE(kernel32, Sleep, 1) { if (a[0] == 0) sched_yield(); else usleep(a[0] * 1000); return 0; }
+/* Sleep(0) gives way to a thread that is waiting to run. A thread that does nothing else (EverQuest's sound listener
+   looks at a flag and calls Sleep(0), for ever) kept one processor fully busy: when it has come straight back 50 times
+   in a row it is only waiting, and is given a millisecond. One that works between its calls is never slowed. */
+static void give_way(void) {
+    static __thread uint64_t last; static __thread int idle; uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (t - last < 10000) idle++; else idle = 0;
+    if (idle >= 50) { usleep(1000); idle = 49; } else sched_yield();
+    last = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+}
+NATIVE(kernel32, Sleep, 1) { if (a[0] == 0) give_way(); else usleep(a[0] * 1000); return 0; }
 /* APCs: a routine queued for this thread (ReadFileEx/WriteFileEx completions, QueueUserAPC on itself) runs when the
    thread next waits alertably, as on Windows. TrackMania Nations Forever reads its packs with ReadFileEx and waits in
    SleepEx; without these its completion never came and it logged "ReadAll failed" forever. */
@@ -497,7 +509,7 @@ int pe2_apc_run(void) {          /* runs every queued routine; 1 when any ran (t
 }
 NATIVE(kernel32, SleepEx, 2) {
     if (a[1] && pe2_apc_run()) return 0xc0;
-    if (a[0] == 0) sched_yield(); else if (a[0] != 0xffffffffu || !a[1]) usleep(a[0] == 0xffffffffu ? 1000000 : a[0] * 1000);
+    if (a[0] == 0) give_way(); else if (a[0] != 0xffffffffu || !a[1]) usleep(a[0] == 0xffffffffu ? 1000000 : a[0] * 1000);
     else while (!pe2_apc_run()) usleep(1000);   /* INFINITE and alertable: until a routine runs */
     return a[1] && pe2_apc_run() ? 0xc0 : 0;
 }

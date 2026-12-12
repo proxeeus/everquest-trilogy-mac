@@ -84,7 +84,8 @@ static NSString *const SRC = @"#include <metal_stdlib>\nusing namespace metal;\n
 "  if (!ok) discard_fragment(); if (u.fogon) cur.rgb = mix(u.fog.rgb, cur.rgb, i.s.a); return cur; }\n"
 "fragment float4 fc(constant float4 &c [[buffer(1)]]) { return c; }\n"
 "struct C { float4 p [[position]]; };\n"
-"vertex C vc(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { C o; o.p = float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, z, 1.0); return o; }\n";
+"vertex C vc(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { C o; o.p = float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, z, 1.0); return o; }\n"
+"fragment float4 fp(C i [[stage_in]], texture2d<float> t [[texture(0)]]) { return float4(t.read(uint2(i.p.xy)).rgb, 1.0); }\n";
 
 static int gpu(void) {
     if (g_mtl) return g_lib != nil;
@@ -122,6 +123,20 @@ static id<MTLTexture> target_of(ddsurf *s) {
     id<MTLTexture> t = [b newTextureWithDescriptor:td offset:0 bytesPerRow:(NSUInteger)s->pitch]; [b release];
     if (!t) ONCE("no texture over a target's memory\n");
     s->rt = t; return t;
+}
+int d3d7_copy(ddsurf *s, IOSurfaceRef to, void **tex) {
+    static id<MTLRenderPipelineState> p; if (!s->gpu_mem || !s->px || !gpu()) return 0; id<MTLTexture> from = target_of(s); if (!from) return 0;
+    @autoreleasepool {
+        if (!p) { MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease]; pd.vertexFunction = [[g_lib newFunctionWithName:@"vc"] autorelease]; pd.fragmentFunction = [[g_lib newFunctionWithName:@"fp"] autorelease];
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm; p = [g_mtl newRenderPipelineStateWithDescriptor:pd error:nil]; if (!p) return 0; }
+        if (!*tex) { MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:IOSurfaceGetWidth(to) height:IOSurfaceGetHeight(to) mipmapped:NO];
+            td.storageMode = MTLStorageModeShared; td.usage = MTLTextureUsageRenderTarget; *tex = [g_mtl newTextureWithDescriptor:td iosurface:to plane:0]; if (!*tex) { ONCE("no texture over the screen's picture\n"); return 0; } }
+        end_pass(); if (!g_cb) g_cb = [[g_q commandBuffer] retain];
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor]; rp.colorAttachments[0].texture = (id<MTLTexture>)*tex; rp.colorAttachments[0].loadAction = MTLLoadActionDontCare; rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:rp]; float z = 0;
+        [e setRenderPipelineState:p]; [e setVertexBytes:&z length:4 atIndex:0]; [e setFragmentTexture:from atIndex:0]; [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3]; [e endEncoding];
+    }
+    return 1;
 }
 static id<MTLTexture> depth_of(ddsurf *z, int w, int h, int *fresh) {
     if (z->depth && z->depth_w == w && z->depth_h == h) return (id<MTLTexture>)z->depth;

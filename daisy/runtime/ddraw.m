@@ -157,6 +157,9 @@ static void attach_layer(dddev *d) {
         [v.layer addSublayer:ly]; [CATransaction commit];
     };
     if (pthread_main_np()) at(); else dispatch_sync(dispatch_get_main_queue(), at);
+#ifdef PE2_GUI32
+    void w64_mode_placed(void); if (d->mode_set) w64_mode_placed();
+#endif
 }
 uint32_t dd_px_to_bgra(const ddsurf *s, uint32_t v) {
     uint32_t c = to_bgra(s, v); if (!s->amask) return c;
@@ -165,6 +168,29 @@ uint32_t dd_px_to_bgra(const ddsurf *s, uint32_t v) {
 }
 uint32_t dd_surface7(ddsurf *s) { return s_ifc(s, 4); }
 uint32_t dd_device7(dddev *d) { return dd_ifc(d, 3); }
+/* the next of three pictures the screen shows in turn, w x h */
+static IOSurfaceRef ring_next(dddev *d, int w, int h) {
+    if (w != d->rw || h != d->rh) {
+        for (int i = 0; i < 3; i++) { if (d->ring[i]) CFRelease(d->ring[i]); [(id)d->ringtex[i] release]; d->ringtex[i] = 0;
+            NSDictionary *p = @{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA') };
+            d->ring[i] = IOSurfaceCreate((CFDictionaryRef)p); }
+        d->rw = w; d->rh = h;
+    }
+    return d->ring[d->rcur = (d->rcur + 1) % 3];
+}
+static void put_up(dddev *d, IOSurfaceRef o) {
+    CFRetain(o); CALayer *ly = d->ly;
+    dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.contents = (id)o; [CATransaction commit]; CFRelease(o); });
+    d->last_show = mach_absolute_time(); d->dirty = 0;
+}
+/* a full-screen program's flip: the GPU itself draws the finished back buffer into the picture, with the frame's own
+   work (at 3024x1890 the processor's copy is 23 million bytes a frame). Ends the frame. 0: show() has to do it */
+static int show_gpu(dddev *d, ddsurf *s) {
+    if (!d || !(d->coop & 0x11)) return 0;
+    pthread_mutex_lock(&d->mu); attach_layer(d); int ok = 0;
+    if (d->ly) { IOSurfaceRef o = ring_next(d, s->w, s->h); ok = o && d3d7_copy(s, o, &d->ringtex[d->rcur]); d3d7_finish(); if (ok) put_up(d, o); }
+    pthread_mutex_unlock(&d->mu); return ok;
+}
 static void show(dddev *d) {
     ddsurf *s = d->primary; if (!s || !s->px) return;
     pthread_mutex_lock(&d->mu);
@@ -178,15 +204,9 @@ static void show(dddev *d) {
         if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x0 + w > s->w) w = s->w - x0; if (y0 + h > s->h) h = s->h - y0;
     }
     if (w <= 0 || h <= 0 || !d->ly) { pthread_mutex_unlock(&d->mu); return; }
-    if (w != d->rw || h != d->rh) {
-        for (int i = 0; i < 3; i++) { if (d->ring[i]) CFRelease(d->ring[i]);
-            NSDictionary *p = @{ (id)kIOSurfaceWidth: @(w), (id)kIOSurfaceHeight: @(h), (id)kIOSurfaceBytesPerElement: @4, (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA') };
-            d->ring[i] = IOSurfaceCreate((CFDictionaryRef)p); }
-        d->rw = w; d->rh = h;
-    }
     static uint32_t *t16, t16_g;   /* every 16-bit colour as shown, for the channel masks it was made with */
     if (s->bpp == 16 && (!t16 || t16_g != s->gmask)) { if (!t16) t16 = malloc(65536 * 4); for (uint32_t v = 0; v < 65536; v++) t16[v] = to_bgra(s, v); t16_g = s->gmask; }
-    IOSurfaceRef o = d->ring[d->rcur]; d->rcur = (d->rcur + 1) % 3;
+    IOSurfaceRef o = ring_next(d, w, h); if (!o) { pthread_mutex_unlock(&d->mu); return; }
     IOSurfaceLock(o, 0, 0); uint8_t *dst = IOSurfaceGetBaseAddress(o); size_t dp = IOSurfaceGetBytesPerRow(o);
     for (int y = 0; y < h; y++) {
         uint32_t *row = (uint32_t *)(dst + y * dp);
@@ -194,10 +214,7 @@ static void show(dddev *d) {
         else if (s->bpp == 16) { const uint16_t *sr = (const uint16_t *)(s->px + (y0 + y) * s->pitch) + x0; for (int x = 0; x < w; x++) row[x] = t16[sr[x]]; }
         else for (int x = 0; x < w; x++) row[x] = to_bgra(s, get_px(s, x0 + x, y0 + y));
     }
-    IOSurfaceUnlock(o, 0, 0);
-    CFRetain(o); CALayer *ly = d->ly;
-    dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.contents = (id)o; [CATransaction commit]; CFRelease(o); });
-    d->last_show = mach_absolute_time(); d->dirty = 0;
+    IOSurfaceUnlock(o, 0, 0); put_up(d, o);
     pthread_mutex_unlock(&d->mu);
 }
 /* a game that draws straight onto the primary (no flip) is shown at most 60 times a second, by a timer */
@@ -324,13 +341,15 @@ NATIVE(ddimpl, DuplicateSurface, 3) { return DDERR_UNSUPPORTED; }
 NATIVE(ddimpl, EnumDisplayModes, 5) {
     static const int m[][2] = {{320, 200}, {320, 240}, {640, 400}, {640, 480}, {800, 600}, {1024, 768}, {1152, 864}, {1280, 720}, {1280, 800}, {1280, 960}, {1280, 1024}, {1366, 768}, {1600, 900}, {1600, 1200}, {1680, 1050}, {1920, 1080}};
     static const int b[] = {8, 16, 32};
+    int n = (int)(sizeof m / sizeof *m), x[2]; int pe2_eq_mode(int i, int *w, int *h);   /* runtime/eqclient.c: the Mac's own sizes */
     int v47 = VER(a[0]) >= 2; uint32_t sz = v47 ? 124 : 108; uint8_t *ds = lo_alloc(sz, 1);
     const uint32_t *flt = P(a[2]);
-    for (int i = 0; i < (int)(sizeof m / sizeof *m); i++) for (int j = 0; j < 3; j++) {
-        if (flt && (flt[1] & 4) && flt[3] != (uint32_t)m[i][0]) continue;
-        if (flt && (flt[1] & 2) && flt[2] != (uint32_t)m[i][1]) continue;
+    for (int i = 0; i < n || pe2_eq_mode(i - n, x, x + 1); i++) for (int j = 0; j < 3; j++) {
+        const int *q = i < n ? m[i] : x;
+        if (flt && (flt[1] & 4) && flt[3] != (uint32_t)q[0]) continue;
+        if (flt && (flt[1] & 2) && flt[2] != (uint32_t)q[1]) continue;
         if (flt && (flt[1] & 0x1000) && ((uint32_t *)(flt + 18))[3] != (uint32_t)b[j]) continue;
-        ddsurf t = {0}; t.w = m[i][0]; t.h = m[i][1]; set_format(&t, b[j], 0, 0, 0, 0); t.pitch = t.w * b[j] / 8;
+        ddsurf t = {0}; t.w = q[0]; t.h = q[1]; set_format(&t, b[j], 0, 0, 0, 0); t.pitch = t.w * b[j] / 8;
         *(uint32_t *)ds = sz; fill_desc(&t, ds, v47); ((uint32_t *)ds)[1] |= 0x40000; ((uint32_t *)ds)[6] = 60;   /* REFRESHRATE */
         uint32_t args[2] = {A32(ds), a[3]};
         if (!(uint32_t)pe2_callback(a[4], args, 2)) { lo_free(ds); return DD_OK; }
@@ -453,6 +472,12 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
         if (same && !key && !mx && dw == sw && dr.l >= 0 && dr.r <= d->w && sr.l >= 0 && sr.r <= s->w) {
             int bp = d->bpp / 8; memmove(d->px + ty * d->pitch + dr.l * bp, s->px + sy * s->pitch + sr.l * bp, (size_t)(dw * bp)); continue;
         }
+        if (same && key && !mx && dw == sw && d->bpp >= 16 && d->bpp != 24 && dr.l >= 0 && dr.r <= d->w && sr.l >= 0 && sr.r <= s->w) {
+            void *to = d->px + ty * d->pitch + dr.l * (d->bpp / 8); const void *from = s->px + sy * s->pitch + sr.l * (s->bpp / 8);
+            if (d->bpp == 16) { uint16_t *q = to; const uint16_t *v = from; for (int x = 0; x < dw; x++) if (v[x] < klo || v[x] > khi) q[x] = v[x]; }
+            else { uint32_t *q = to; const uint32_t *v = from; for (int x = 0; x < dw; x++) if (v[x] < klo || v[x] > khi) q[x] = v[x]; }
+            continue;
+        }
         for (int x = 0; x < dw; x++) {
             int tx = dr.l + x; if (tx < 0 || tx >= d->w) continue;
             int sx = sr.l + (mx ? (dw - 1 - x) : x) * sw / dw; if (sx < 0 || sx >= s->w) continue;
@@ -466,13 +491,14 @@ static int ops(void) { static int l = -1, n; if (l < 0) l = getenv("DAISY_DD_TRA
 /* where a blit onto a windowed game's primary lands: the program gives desktop coordinates already */
 NATIVE(ddsimpl, Blt, 6) {
     ddsurf *d = S(a[0]); if (!d->px) return DDERR_GENERIC;
-    d3d7_finish(); d->uniq++;
+    if (d->gpu_mem || (a[2] && S(a[2])->gpu_mem)) d3d7_finish(); d->uniq++;   /* a texture is copied when drawn with: nothing to wait for */
     if (ops()) { const int32_t *q = P(a[1]), *z = P(a[3]); fprintf(stderr, "ddraw: Blt to %p%s px %p [%d %d %d %d] from %p [%d %d %d %d] flags %#x\n", d, d->primary ? " (primary)" : "", d->px, q ? q[0] : -1, q ? q[1] : -1, q ? q[2] : -1, q ? q[3] : -1, a[2] ? (void *)S(a[2]) : 0, z ? z[0] : -1, z ? z[1] : -1, z ? z[2] : -1, z ? z[3] : -1, a[4]); }
     uint32_t fl = a[4]; const uint32_t *fx = P(a[5]); rc dr;
     if (!rect_of(d, a[1], &dr)) return DD_OK;
     if (fl & 0x400) {                                   /* DDBLT_COLORFILL */
         uint32_t c = fx ? fx[20] : 0;
-        for (int y = dr.t < 0 ? 0 : dr.t; y < dr.b && y < d->h; y++) for (int x = dr.l < 0 ? 0 : dr.l; x < dr.r && x < d->w; x++) put_px(d, x, y, c);
+        int x0 = dr.l < 0 ? 0 : dr.l, y0 = dr.t < 0 ? 0 : dr.t, x1 = dr.r < d->w ? dr.r : d->w, bp = d->bpp / 8; if (x1 <= x0) return DD_OK;
+        for (int y = y0; y < dr.b && y < d->h; y++) if (y == y0) for (int x = x0; x < x1; x++) put_px(d, x, y, c); else memcpy(d->px + y * d->pitch + x0 * bp, d->px + y0 * d->pitch + x0 * bp, (size_t)((x1 - x0) * bp));
     } else if (a[2]) {
         ddsurf *s = S(a[2]); rc sr; if (!s->px || !rect_of(s, a[3], &sr)) return DD_OK;
         int key = 0; uint32_t klo = 0, khi = 0;
@@ -488,7 +514,7 @@ NATIVE(ddsimpl, Blt, 6) {
 NATIVE(ddsimpl, BltBatch, 4) { return DDERR_UNSUPPORTED; }
 NATIVE(ddsimpl, BltFast, 6) {
     ddsurf *d = S(a[0]), *s = S(a[3]); if (!d->px || !s->px) return DDERR_GENERIC;
-    d3d7_finish(); d->uniq++;
+    if (d->gpu_mem || s->gpu_mem) d3d7_finish(); d->uniq++;
     if (ops()) fprintf(stderr, "ddraw: BltFast to %p%s at %d,%d from %p flags %#x\n", d, d->primary ? " (primary)" : "", a[1], a[2], s, a[5]);
     rc sr; if (!rect_of(s, a[4], &sr)) return DD_OK;
     rc dr = {(int)a[1], (int)a[2], (int)a[1] + sr.r - sr.l, (int)a[2] + sr.b - sr.t};
@@ -519,15 +545,15 @@ NATIVE(ddsimpl, Flip, 3) {
     if (ops()) fprintf(stderr, "ddraw: Flip %p override %#x flags %#x\n", S(a[0]), a[1], a[2]);
     ddsurf *f = S(a[0]); if (!f->primary || f->chain_n < 2) { if (f->dd) show(f->dd); return DD_OK; }
     /* the pictures move one step along the chain; the objects stay where the program holds them */
-    d3d7_finish();
     /* a primary asked for in system memory has no hardware to swap buffers: DirectDraw emulates the flip by copying the
        back buffer to the screen, and the back buffer keeps its picture. EverQuest's login (caps 0xA18) draws each
        screen once and flips on; with swapped buffers it flickered between that screen and an empty one */
-    if (f->caps & 0x800) { memcpy(f->chain[0]->px, f->chain[1]->px, (size_t)(f->pitch * f->h)); show(f->dd); if (!(a[2] & 8)) tick60(); return DD_OK; }
+    if (f->caps & 0x800) { d3d7_finish(); memcpy(f->chain[0]->px, f->chain[1]->px, (size_t)(f->pitch * f->h)); show(f->dd); if (!(a[2] & 8)) tick60(); return DD_OK; }
+    int shown = show_gpu(f->dd, f->chain[1]); if (!shown) d3d7_finish();
     ddsurf *c0 = f->chain[0]; uint8_t *front = c0->px, *fbase = c0->px_base; void *frt = c0->rt;
     for (int i = 0; i < f->chain_n - 1; i++) { ddsurf *x = f->chain[i], *y = f->chain[i + 1]; x->px = y->px; x->px_base = y->px_base; x->rt = y->rt; }
     ddsurf *cn = f->chain[f->chain_n - 1]; cn->px = front; cn->px_base = fbase; cn->rt = frt;
-    show(f->dd); if (!(a[2] & 8)) tick60();   /* unless DDFLIP_NOVSYNC */
+    if (!shown) show(f->dd); if (!(a[2] & 8)) tick60();   /* unless DDFLIP_NOVSYNC */
     return DD_OK;
 }
 NATIVE(ddsimpl, GetAttachedSurface, 3) {
@@ -549,22 +575,29 @@ NATIVE(ddsimpl, GetColorKey, 3) {
    ReleaseDC. Where the window layer has no real drawing (the classic game runtime) the text is simply not drawn. */
 NATIVE(ddsimpl, GetDC, 2) {
     ddsurf *s = S(a[0]); if (!s->px || !a[1]) return DDERR_INVALIDPARAMS;
-    d3d7_finish(); if (s->dc) { PUTOBJ(a[1], s->dc); return DD_OK; }
+    if (s->gpu_mem) d3d7_finish(); if (s->dc) { PUTOBJ(a[1], s->dc); return DD_OK; }
     static pe2_fn cdc, dib, sel; if (!cdc) { cdc = pe2_native_fn("gdi32.dll", "CreateCompatibleDC"); dib = pe2_native_fn("gdi32.dll", "CreateDIBSection"); sel = pe2_native_fn("gdi32.dll", "SelectObject"); }
     if (!cdc || !dib || !sel) return DDERR_CANTCREATEDC;
     uint32_t z = 0; uint32_t dc = (uint32_t)cdc(&z); if (!dc) return DDERR_CANTCREATEDC;
-    uint32_t *bi = lo_alloc(40 + 16, 1); bi[0] = 40; bi[1] = (uint32_t)s->w; bi[2] = (uint32_t)-s->h; ((uint16_t *)bi)[6] = 1; ((uint16_t *)bi)[7] = 32;
+#ifdef PE2_GUI32
+    int over = s->bpp == 32 && s->rmask == 0xFF0000 && s->gmask == 0xFF00 && s->bmask == 0xFF && !s->amask;   /* GDI's own format: it draws on the surface itself */
+#else
+    int over = 0;
+#endif
+    uint32_t *bi = lo_alloc(40 + 16, 1); bi[0] = 40; bi[1] = over ? 1 : (uint32_t)s->w; bi[2] = over ? -1u : (uint32_t)-s->h; ((uint16_t *)bi)[6] = 1; ((uint16_t *)bi)[7] = 32;
     uint32_t *pbits = lo_alloc(4, 1); uint32_t da[6] = {dc, A32(bi), 0, A32(pbits), 0, 0};
     uint32_t bmp = (uint32_t)dib(da); uint8_t *bits = P(*pbits); lo_free(pbits); lo_free(bi);
     if (!bmp || !bits) return DDERR_CANTCREATEDC;
-    uint32_t sa[2] = {dc, bmp}; sel(sa);
-    for (int y = 0; y < s->h; y++) for (int x = 0; x < s->w; x++) ((uint32_t *)bits)[y * s->w + x] = to_bgra(s, get_px(s, x, y)) & 0xFFFFFF;
-    s->dc = dc; s->dcbmp = bmp; s->dcbits = bits;
+#ifdef PE2_GUI32
+    void w64_bitmap_over(void *h, uint8_t *px, int w, int hh, int stride); if (over) w64_bitmap_over(P(bmp), s->px, s->w, s->h, s->pitch);
+#endif
+    uint32_t sa[2] = {dc, bmp}; sel(sa); s->dc = dc; s->dcbmp = bmp; s->dcbits = over ? 0 : bits;
+    if (!over) for (int y = 0; y < s->h; y++) for (int x = 0; x < s->w; x++) ((uint32_t *)bits)[y * s->w + x] = to_bgra(s, get_px(s, x, y)) & 0xFFFFFF;
     PUTOBJ(a[1], dc); return DD_OK;
 }
 NATIVE(ddsimpl, ReleaseDC, 2) {
     ddsurf *s = S(a[0]); if (!s->dc) return DD_OK;
-    for (int y = 0; y < s->h; y++) for (int x = 0; x < s->w; x++) {
+    if (s->dcbits) for (int y = 0; y < s->h; y++) for (int x = 0; x < s->w; x++) {
         uint32_t c = ((uint32_t *)s->dcbits)[y * s->w + x] | 0xFF000000u;
         if (c != (to_bgra(s, get_px(s, x, y)) | 0xFF000000u)) put_px(s, x, y, from_bgra(s, c));   /* only what GDI changed */
     }
