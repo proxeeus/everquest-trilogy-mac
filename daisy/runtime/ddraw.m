@@ -7,12 +7,10 @@
    windowed game's primary is the desktop, and the part under its window's client area is what is shown.
 
    One implementation object stands behind each version of an interface (IDirectDraw, 2, 4, 7; IDirectDrawSurface,
-   2, 3, 4, 7): QueryInterface hands back the same object through that version's method table. Direct3D's interfaces
-   (IDirect3D through 7) are not here, so QueryInterface for them fails and a game that can draw without them does. */
-#import <Cocoa/Cocoa.h>
-#import <QuartzCore/QuartzCore.h>
-#import <IOSurface/IOSurface.h>
-#include "pe2.h"
+   2, 3, 4, 7): QueryInterface hands back the same object through that version's method table. Direct3D 7 is in
+   runtime/d3d7.m and draws into these surfaces; its older interfaces (IDirect3D, 2 and 3) are not here, so
+   QueryInterface for them fails and a game that can draw without them does. */
+#include "ddraw_priv.h"
 #include "w32heap.h"
 #include <pthread.h>
 #include <stdio.h>
@@ -26,7 +24,7 @@ uint32_t com_vtable(const char *iface, const char *const *methods, uint32_t n);
 void *com_new(uint32_t vtbl, uint32_t size);
 #ifdef PE2_GUI32
 NSView *w64_view(void *h);
-static NSView *hwnd_view(uint32_t h) { return w64_view((void *)(uintptr_t)h); }
+static NSView *hwnd_view(uint32_t h) { return w64_view(P(h)); }
 #else
 NSView *pe2_hwnd_view(uint32_t h);
 static NSView *hwnd_view(uint32_t h) { return pe2_hwnd_view(h); }
@@ -81,36 +79,6 @@ static void tables(void) {
 }
 
 /* ---------------- objects ---------------- */
-typedef struct ddobj { int ref; uint32_t ifc[5]; } ddobj;   /* the wrapper handed out for each interface version */
-typedef struct ddpal { ddobj o; uint32_t bgra[256]; uint8_t raw[256 * 4]; uint32_t caps; } ddpal;
-typedef struct ddclip { ddobj o; uint32_t hwnd; } ddclip;
-struct dddev;
-typedef struct ddsurf {
-    ddobj o; struct dddev *dd;
-    int w, h, bpp, pitch; uint32_t caps; uint8_t *px;
-    uint32_t rmask, gmask, bmask, amask;
-    int has_srckey, has_dstkey; uint32_t srckey_lo, srckey_hi, dstkey_lo, dstkey_hi;
-    ddpal *pal; ddclip *clip;
-    struct ddsurf *back;          /* the flip chain (the primary's first back buffer), or an attached z-buffer */
-    struct ddsurf *zbuf;
-    int primary, chain_n; struct ddsurf **chain;   /* the primary owns its chain: [0] = front */
-    uint32_t dc, dcbmp; uint8_t *dcbits;            /* GetDC */
-    uint32_t uniq;
-} ddsurf;
-typedef struct dddev {
-    ddobj o; uint32_t hwnd, coop; int mw, mh, mbpp, mode_set;
-    ddsurf *primary;
-    /* showing frames */
-    CALayer *ly; NSView *view; IOSurfaceRef ring[3]; int rw, rh, rcur; uint64_t last_show; int dirty;
-    dispatch_source_t timer; pthread_mutex_t mu;
-} dddev;
-
-static void *IMPL(uint32_t obj) { uint64_t p; memcpy(&p, (uint32_t *)P(obj) + CO_RES, 8); return (void *)(uintptr_t)p; }
-static int VER(uint32_t obj) { return (int)((uint32_t *)P(obj))[CO_KIND]; }
-static uint32_t ifc(ddobj *o, uint32_t vt, int slot) {
-    if (!o->ifc[slot]) { uint32_t *w = com_new(vt, 32); uint64_t p = (uint64_t)(uintptr_t)o; memcpy(w + CO_RES, &p, 8); w[CO_KIND] = (uint32_t)slot; o->ifc[slot] = A32(w); }
-    return o->ifc[slot];
-}
 static uint32_t dd_ifc(dddev *d, int slot) { return ifc(&d->o, vt_dd[slot], slot); }
 static uint32_t s_ifc(ddsurf *s, int slot) { return ifc(&s->o, vt_s[slot], slot); }
 
@@ -125,6 +93,12 @@ static void set_format(ddsurf *s, int bpp, uint32_t r, uint32_t g, uint32_t b, u
     if (!r && bpp == 32) { s->rmask = 0xFF0000; s->gmask = 0xFF00; s->bmask = 0xFF; }
 }
 static int alloc_px(ddsurf *s) {
+    if (s->gpu_mem) {   /* whole 16 KB pages, and rows as Metal wants them for a texture over plain memory */
+        s->pitch = ((s->w * (s->bpp / 8)) + 255) & ~255;
+        uint32_t n = ((uint32_t)(s->pitch * s->h) + 0x3fff) & ~0x3fffu;
+        s->px_base = lo_alloc(n + 0x4000, 1); if (!s->px_base) return 0;
+        s->px = (uint8_t *)(((uintptr_t)s->px_base + 0x3fff) & ~(uintptr_t)0x3fff); return 1;
+    }
     s->pitch = ((s->w * (s->bpp / 8)) + 3) & ~3;
     s->px = lo_alloc((uint32_t)(s->pitch * s->h ? s->pitch * s->h : 4), 1);
     return s->px != 0;
@@ -184,6 +158,13 @@ static void attach_layer(dddev *d) {
     };
     if (pthread_main_np()) at(); else dispatch_sync(dispatch_get_main_queue(), at);
 }
+uint32_t dd_px_to_bgra(const ddsurf *s, uint32_t v) {
+    uint32_t c = to_bgra(s, v); if (!s->amask) return c;
+    uint32_t m = s->amask, sh = (uint32_t)__builtin_ctz(m), top = m >> sh, a = (v & m) >> sh;
+    return (c & 0xFFFFFF) | ((a * 255 + top / 2) / top) << 24;
+}
+uint32_t dd_surface7(ddsurf *s) { return s_ifc(s, 4); }
+uint32_t dd_device7(dddev *d) { return dd_ifc(d, 3); }
 static void show(dddev *d) {
     ddsurf *s = d->primary; if (!s || !s->px) return;
     pthread_mutex_lock(&d->mu);
@@ -203,11 +184,14 @@ static void show(dddev *d) {
             d->ring[i] = IOSurfaceCreate((CFDictionaryRef)p); }
         d->rw = w; d->rh = h;
     }
+    static uint32_t *t16, t16_g;   /* every 16-bit colour as shown, for the channel masks it was made with */
+    if (s->bpp == 16 && (!t16 || t16_g != s->gmask)) { if (!t16) t16 = malloc(65536 * 4); for (uint32_t v = 0; v < 65536; v++) t16[v] = to_bgra(s, v); t16_g = s->gmask; }
     IOSurfaceRef o = d->ring[d->rcur]; d->rcur = (d->rcur + 1) % 3;
     IOSurfaceLock(o, 0, 0); uint8_t *dst = IOSurfaceGetBaseAddress(o); size_t dp = IOSurfaceGetBytesPerRow(o);
     for (int y = 0; y < h; y++) {
         uint32_t *row = (uint32_t *)(dst + y * dp);
         if (s->bpp == 32 && s->rmask == 0xFF0000) { const uint32_t *sr = (const uint32_t *)(s->px + (y0 + y) * s->pitch) + x0; for (int x = 0; x < w; x++) row[x] = sr[x] | 0xFF000000u; }
+        else if (s->bpp == 16) { const uint16_t *sr = (const uint16_t *)(s->px + (y0 + y) * s->pitch) + x0; for (int x = 0; x < w; x++) row[x] = t16[sr[x]]; }
         else for (int x = 0; x < w; x++) row[x] = to_bgra(s, get_px(s, x0 + x, y0 + y));
     }
     IOSurfaceUnlock(o, 0, 0);
@@ -259,6 +243,7 @@ static uint32_t dd_release(ddobj *o) { return (uint32_t)--o->ref; }
 NATIVE(ddimpl, QueryInterface, 3) {
     dddev *d = IMPL(a[0]); uint32_t d1 = a[1] ? *(uint32_t *)P(a[1]) : 0; int sl = dd_slot_of(d1);
     if (d1 == 0) sl = VER(a[0]);                       /* IUnknown */
+    if (d1 == 0xF5049E77) { PUTOBJ(a[2], d3d7_interface(d)); return DD_OK; }   /* IDirect3D7 */
     if (sl < 0) { TR("QueryInterface %08x: no\n", d1); if (a[2]) PUTOBJ(a[2], 0); return DDERR_NOINTERFACE; }
     d->o.ref++; PUTOBJ(a[2], dd_ifc(d, sl)); return DD_OK;
 }
@@ -274,6 +259,7 @@ NATIVE(ddimpl, CreatePalette, 5) {
 }
 static void fill_pf(const ddsurf *s, uint8_t *pf) {
     memset(pf, 0, 32); uint32_t *u = (uint32_t *)pf; u[0] = 32;
+    if (s->zbits) { u[1] = 0x400; u[3] = (uint32_t)s->zbits; u[5] = s->zbits == 16 ? 0xFFFF : s->zbits == 24 ? 0xFFFFFF : 0xFFFFFFFF; return; }   /* DDPF_ZBUFFER */
     if (s->bpp == 8) { u[1] = 0x60; u[3] = 8; }       /* DDPF_RGB | DDPF_PALETTEINDEXED8 */
     else { u[1] = 0x40 | (s->amask ? 1 : 0); u[3] = (uint32_t)s->bpp; u[4] = s->rmask; u[5] = s->gmask; u[6] = s->bmask; u[7] = s->amask; }
 }
@@ -284,11 +270,13 @@ static void fill_desc(const ddsurf *s, uint8_t *d, int v47) {
     u[2] = (uint32_t)s->h; u[3] = (uint32_t)s->w; u[4] = (uint32_t)s->pitch;
     if (s->chain_n > 1) { u[1] |= 0x20; u[5] = (uint32_t)s->chain_n - 1; }
     if (s->has_srckey) { u[1] |= 0x10000; u[16] = s->srckey_lo; u[17] = s->srckey_hi; }
-    fill_pf(s, d + 72); u[26] = s->caps;
+    if (s->mips > 1) { u[1] |= 0x20000; u[6] = (uint32_t)s->mips; }
+    fill_pf(s, d + 72); u[26] = s->caps; if (size == 124) u[27] = s->caps2;
 }
 static int mode_ok(int w, int h, int bpp) { return w > 0 && h > 0 && (bpp == 8 || bpp == 16 || bpp == 32); }
 static ddsurf *surf_new(dddev *d, int w, int h, int bpp, uint32_t caps) {
     ddsurf *s = calloc(1, sizeof *s); s->o.ref = 1; s->dd = d; s->w = w; s->h = h; s->caps = caps;
+    s->gpu_mem = (caps & (0x200 | 0x2000)) != 0 || (caps & 0x4);   /* primary, 3D target, back buffer */
     set_format(s, bpp, 0, 0, 0, 0);
     if (!alloc_px(s)) { free(s); return 0; }
     return s;
@@ -298,7 +286,9 @@ NATIVE(ddimpl, CreateSurface, 4) {
     uint32_t *u = (uint32_t *)ds, fl = u[1], caps = (fl & 1) ? u[26] : 0;
     int slot = VER(a[0]) == 3 ? 4 : VER(a[0]) == 2 ? 3 : 0;   /* IDirectDraw7 makes IDirectDrawSurface7, 4 makes 4 */
     int bpp = d->mbpp;
-    if (fl & 0x1000) { uint32_t *pf = (uint32_t *)(ds + 72); if (pf[1] & 0x20) bpp = 8; else if (pf[1] & 0x40) bpp = (int)pf[3]; }
+    int zbits = 0;
+    if (fl & 0x1000) { uint32_t *pf = (uint32_t *)(ds + 72); if (pf[1] & 0x20) bpp = 8; else if (pf[1] & 0x40) bpp = (int)pf[3]; else if (pf[1] & 0x400) { zbits = (int)pf[3]; bpp = zbits == 16 ? 16 : 32; } }
+    uint32_t caps2 = (fl & 1) && u[0] == 124 ? u[27] : 0;
     ddsurf *s;
     if (caps & 0x200) {                                /* the primary (and its back buffers) */
         s = surf_new(d, d->mw, d->mh, d->mbpp, caps | 0x8000 | 0x20); if (!s) return DDERR_OUTOFMEMORY;
@@ -315,7 +305,18 @@ NATIVE(ddimpl, CreateSurface, 4) {
         s = surf_new(d, w, h, bpp, caps ? caps : 0x40); if (!s) return DDERR_OUTOFMEMORY;
         if (fl & 0x1000) { uint32_t *pf = (uint32_t *)(ds + 72); if ((pf[1] & 0x40) && !(pf[1] & 0x20)) set_format(s, bpp, pf[4], pf[5], pf[6], (pf[1] & 1) ? pf[7] : 0); }
         if (fl & 0x10000) { s->has_srckey = 1; s->srckey_lo = u[16]; s->srckey_hi = u[17]; }
-        TR("surface %dx%d %d bpp caps %#x\n", w, h, s->bpp, s->caps);
+        s->zbits = zbits; s->caps2 = caps2;
+        if ((caps & 0x401000) == 0x401000 && (caps & 0x8)) {   /* a texture with its smaller levels: each is attached to the one above */
+            int n = 1; for (int x = w > h ? w : h; x > 1; x >>= 1) n++;
+            if ((fl & 0x20000) && u[6] && (int)u[6] < n) n = (int)u[6];
+            s->mips = n; ddsurf *top = s;
+            for (int i = 1; i < n; i++) {
+                int mw = w >> i, mh = h >> i; ddsurf *m = surf_new(d, mw ? mw : 1, mh ? mh : 1, bpp, caps); if (!m) return DDERR_OUTOFMEMORY;
+                m->bpp = s->bpp; m->rmask = s->rmask; m->gmask = s->gmask; m->bmask = s->bmask; m->amask = s->amask;
+                m->caps2 = caps2 | 0x10000; m->mips = n - i; top->mip = m; top = m;   /* DDSCAPS2_MIPMAPSUBLEVEL */
+            }
+        }
+        TR("surface %dx%d %d bpp caps %#x/%#x masks %x %x %x %x levels %d z %d\n", w, h, s->bpp, s->caps, s->caps2, s->rmask, s->gmask, s->bmask, s->amask, s->mips, zbits);
     }
     PUTOBJ(a[2], s_ifc(s, slot)); return DD_OK;
 }
@@ -341,7 +342,9 @@ NATIVE(ddimpl, FlipToGDISurface, 1) { return DD_OK; }
 NATIVE(ddimpl, GetCaps, 3) {
     for (int k = 1; k <= 2; k++) { uint32_t *c = P(a[k]); if (!c) continue; uint32_t sz = c[0] ? c[0] : 380; if (sz > 400) sz = 400;
         memset(c, 0, sz); c[0] = sz; c[1] = 0x40 | 0x200 | 0x400000 | 0x04000000 | 0x8000;   /* BLT BLTSTRETCH COLORKEY BLTCOLORFILL PALETTE */
-        c[3] = 0x200; c[6] = 0x4 | 0x40; c[15] = 256u << 20; c[16] = 256u << 20; }
+        c[1] |= 0x1; c[2] = 0x80000 | 0x20000000;                                            /* 3D; CANRENDERWINDOWED FLIPNOVSYNC */
+        c[3] = 0x200; c[6] = 0x4 | 0x40; c[15] = 256u << 20; c[16] = 256u << 20;
+        if (sz >= 380) c[91] = 0x10000000 | 0x400000 | 0x20000 | 0x4000 | 0x2000 | 0x1000 | 0x200 | 0x40 | 0x20 | 0x10 | 0x8 | 0x4; }   /* the surfaces there can be */
     return DD_OK;
 }
 NATIVE(ddimpl, GetDisplayMode, 2) {
@@ -354,14 +357,25 @@ NATIVE(ddimpl, GetMonitorFrequency, 2) { if (a[1]) *(uint32_t *)P(a[1]) = 60; re
 NATIVE(ddimpl, GetScanLine, 2) { if (a[1]) *(uint32_t *)P(a[1]) = 0; return DD_OK; }
 NATIVE(ddimpl, GetVerticalBlankStatus, 2) { static int t; if (a[1]) *(uint32_t *)P(a[1]) = (uint32_t)(t ^= 1); return DD_OK; }
 NATIVE(ddimpl, Initialize, 2) { return DD_OK; }
-NATIVE(ddimpl, RestoreDisplayMode, 1) { return DD_OK; }
+NATIVE(ddimpl, RestoreDisplayMode, 1) {
+#ifdef PE2_GUI32
+    void w64_display_mode(void *h, int mw, int mh); dddev *d = IMPL(a[0]); if (d->mode_set) { d->mode_set = 0; w64_display_mode(0, 0, 0); }
+#endif
+    return DD_OK; }
 NATIVE(ddimpl, SetCooperativeLevel, 3) {
     dddev *d = IMPL(a[0]); d->hwnd = a[1]; d->coop = a[2];
     TR("cooperative level %#x on window %#x\n", a[2], a[1]); return DD_OK;
 }
+/* an exclusive program's window covers the screen of the mode it set, as Windows sees to */
+static void cover(dddev *d) {
+#ifdef PE2_GUI32
+    void w64_display_mode(void *h, int mw, int mh);
+    if (d->mode_set && (d->coop & 0x10) && d->hwnd) w64_display_mode(P(d->hwnd), d->mw, d->mh);
+#endif
+}
 static uint32_t set_mode(dddev *d, int w, int h, int bpp) {
     if (!mode_ok(w, h, bpp)) { TR("display mode %dx%dx%d refused\n", w, h, bpp); return DDERR_INVALIDMODE; }
-    d->mw = w; d->mh = h; d->mbpp = bpp; d->mode_set = 1; TR("display mode %dx%d %d bpp\n", w, h, bpp); return DD_OK;
+    d->mw = w; d->mh = h; d->mbpp = bpp; d->mode_set = 1; TR("display mode %dx%d %d bpp\n", w, h, bpp); cover(d); return DD_OK;
 }
 NATIVE(ddimpl, SetDisplayMode1, 4) { return set_mode(IMPL(a[0]), (int)a[1], (int)a[2], (int)a[3]); }
 NATIVE(ddimpl, SetDisplayMode, 6) { return set_mode(IMPL(a[0]), (int)a[1], (int)a[2], (int)a[3]); }
@@ -414,7 +428,9 @@ NATIVE(ddsimpl, QueryInterface, 3) {
 NATIVE(ddsimpl, AddRef, 1) { return (uint32_t)++S(a[0])->o.ref; }
 NATIVE(ddsimpl, Release, 1) {
     ddsurf *s = S(a[0]); uint32_t r = (uint32_t)--s->o.ref;
-    if (!r && !s->primary && !(s->caps & 0x4)) { lo_free(s->px); s->px = 0; }   /* the object stays: wrappers may still point at it */
+    if (!r && !s->primary && !(s->caps & 0x4)) {        /* the object stays: wrappers may still point at it */
+        for (ddsurf *m = s; m; m = m == s || m->o.ref <= 1 ? m->mip : 0) { if (!m->px) break; d3d7_forget(m); lo_free(m->px_base ? m->px_base : m->px); m->px = m->px_base = 0; }
+    }
     return r;
 }
 NATIVE(ddsimpl, AddAttachedSurface, 2) { ddsurf *s = S(a[0]), *t = S(a[1]); if (t->caps & 0x20000) s->zbuf = t; else if (!s->back) s->back = t; t->o.ref++; return DD_OK; }
@@ -446,9 +462,12 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
         }
     }
 }
+static int ops(void) { static int l = -1, n; if (l < 0) l = getenv("DAISY_DD_TRACE") && atoi(getenv("DAISY_DD_TRACE")) > 1; return l && n++ < 4000; }
 /* where a blit onto a windowed game's primary lands: the program gives desktop coordinates already */
 NATIVE(ddsimpl, Blt, 6) {
     ddsurf *d = S(a[0]); if (!d->px) return DDERR_GENERIC;
+    d3d7_finish(); d->uniq++;
+    if (ops()) { const int32_t *q = P(a[1]), *z = P(a[3]); fprintf(stderr, "ddraw: Blt to %p%s px %p [%d %d %d %d] from %p [%d %d %d %d] flags %#x\n", d, d->primary ? " (primary)" : "", d->px, q ? q[0] : -1, q ? q[1] : -1, q ? q[2] : -1, q ? q[3] : -1, a[2] ? (void *)S(a[2]) : 0, z ? z[0] : -1, z ? z[1] : -1, z ? z[2] : -1, z ? z[3] : -1, a[4]); }
     uint32_t fl = a[4]; const uint32_t *fx = P(a[5]); rc dr;
     if (!rect_of(d, a[1], &dr)) return DD_OK;
     if (fl & 0x400) {                                   /* DDBLT_COLORFILL */
@@ -469,6 +488,8 @@ NATIVE(ddsimpl, Blt, 6) {
 NATIVE(ddsimpl, BltBatch, 4) { return DDERR_UNSUPPORTED; }
 NATIVE(ddsimpl, BltFast, 6) {
     ddsurf *d = S(a[0]), *s = S(a[3]); if (!d->px || !s->px) return DDERR_GENERIC;
+    d3d7_finish(); d->uniq++;
+    if (ops()) fprintf(stderr, "ddraw: BltFast to %p%s at %d,%d from %p flags %#x\n", d, d->primary ? " (primary)" : "", a[1], a[2], s, a[5]);
     rc sr; if (!rect_of(s, a[4], &sr)) return DD_OK;
     rc dr = {(int)a[1], (int)a[2], (int)a[1] + sr.r - sr.l, (int)a[2] + sr.b - sr.t};
     int key = (a[5] & 1) && s->has_srckey;
@@ -479,8 +500,8 @@ NATIVE(ddsimpl, BltFast, 6) {
 NATIVE(ddsimpl, DeleteAttachedSurface, 3) { ddsurf *s = S(a[0]); if (a[2] && s->zbuf == S(a[2])) s->zbuf = 0; return DD_OK; }
 NATIVE(ddsimpl, EnumAttachedSurfaces, 3) {
     ddsurf *s = S(a[0]); int sl = VER(a[0]);
-    ddsurf *list[2] = {s->back, s->zbuf};
-    for (int i = 0; i < 2; i++) if (list[i]) {
+    ddsurf *list[3] = {s->back, s->zbuf, s->mip};
+    for (int i = 0; i < 3; i++) if (list[i]) {
         uint32_t sz = sl >= 3 ? 124 : 108; uint8_t *ds = lo_alloc(sz, 1); *(uint32_t *)ds = sz; fill_desc(list[i], ds, sl >= 3);
         list[i]->o.ref++; uint32_t args[3] = {s_ifc(list[i], sl), A32(ds), a[1]};
         uint32_t r = (uint32_t)pe2_callback(a[2], args, 3); lo_free(ds); if (!r) break;
@@ -488,18 +509,30 @@ NATIVE(ddsimpl, EnumAttachedSurfaces, 3) {
     return DD_OK;
 }
 NATIVE(ddsimpl, EnumOverlayZOrders, 4) { return DD_OK; }
+/* the next 60 Hz tick after the last one a program waited for */
+static void tick60(void) {
+    static uint64_t last; static mach_timebase_info_data_t tb; if (!tb.denom) mach_timebase_info(&tb);
+    uint64_t ns = mach_absolute_time() * tb.numer / tb.denom, per = 1000000000ull / 60;
+    if (ns < last + per) usleep((useconds_t)((last + per - ns) / 1000)); last = ns < last + per ? last + per : ns;
+}
 NATIVE(ddsimpl, Flip, 3) {
+    if (ops()) fprintf(stderr, "ddraw: Flip %p override %#x flags %#x\n", S(a[0]), a[1], a[2]);
     ddsurf *f = S(a[0]); if (!f->primary || f->chain_n < 2) { if (f->dd) show(f->dd); return DD_OK; }
     /* the pictures move one step along the chain; the objects stay where the program holds them */
-    uint8_t *front = f->chain[0]->px;
-    for (int i = 0; i < f->chain_n - 1; i++) f->chain[i]->px = f->chain[i + 1]->px;
-    f->chain[f->chain_n - 1]->px = front;
-    show(f->dd);
+    d3d7_finish();
+    /* a primary asked for in system memory has no hardware to swap buffers: DirectDraw emulates the flip by copying the
+       back buffer to the screen, and the back buffer keeps its picture. EverQuest's login (caps 0xA18) draws each
+       screen once and flips on; with swapped buffers it flickered between that screen and an empty one */
+    if (f->caps & 0x800) { memcpy(f->chain[0]->px, f->chain[1]->px, (size_t)(f->pitch * f->h)); show(f->dd); if (!(a[2] & 8)) tick60(); return DD_OK; }
+    ddsurf *c0 = f->chain[0]; uint8_t *front = c0->px, *fbase = c0->px_base; void *frt = c0->rt;
+    for (int i = 0; i < f->chain_n - 1; i++) { ddsurf *x = f->chain[i], *y = f->chain[i + 1]; x->px = y->px; x->px_base = y->px_base; x->rt = y->rt; }
+    ddsurf *cn = f->chain[f->chain_n - 1]; cn->px = front; cn->px_base = fbase; cn->rt = frt;
+    show(f->dd); if (!(a[2] & 8)) tick60();   /* unless DDFLIP_NOVSYNC */
     return DD_OK;
 }
 NATIVE(ddsimpl, GetAttachedSurface, 3) {
     ddsurf *s = S(a[0]); uint32_t want = a[1] ? *(uint32_t *)P(a[1]) : 0;
-    ddsurf *t = (want & 0x20000) ? s->zbuf : (want & (0x4 | 0x10 | 0x8)) ? s->back : s->back ? s->back : s->zbuf;
+    ddsurf *t = (want & 0x400000) ? s->mip : (want & 0x20000) ? s->zbuf : (want & (0x4 | 0x10 | 0x8)) ? s->back : s->back ? s->back : s->zbuf;
     if (!t) { if (a[2]) PUTOBJ(a[2], 0); return DDERR_NOTFOUND; }
     t->o.ref++; PUTOBJ(a[2], s_ifc(t, VER(a[0]))); return DD_OK;
 }
@@ -516,7 +549,7 @@ NATIVE(ddsimpl, GetColorKey, 3) {
    ReleaseDC. Where the window layer has no real drawing (the classic game runtime) the text is simply not drawn. */
 NATIVE(ddsimpl, GetDC, 2) {
     ddsurf *s = S(a[0]); if (!s->px || !a[1]) return DDERR_INVALIDPARAMS;
-    if (s->dc) { PUTOBJ(a[1], s->dc); return DD_OK; }
+    d3d7_finish(); if (s->dc) { PUTOBJ(a[1], s->dc); return DD_OK; }
     static pe2_fn cdc, dib, sel; if (!cdc) { cdc = pe2_native_fn("gdi32.dll", "CreateCompatibleDC"); dib = pe2_native_fn("gdi32.dll", "CreateDIBSection"); sel = pe2_native_fn("gdi32.dll", "SelectObject"); }
     if (!cdc || !dib || !sel) return DDERR_CANTCREATEDC;
     uint32_t z = 0; uint32_t dc = (uint32_t)cdc(&z); if (!dc) return DDERR_CANTCREATEDC;
@@ -537,7 +570,7 @@ NATIVE(ddsimpl, ReleaseDC, 2) {
     }
     static pe2_fn ddc, dob; if (!ddc) { ddc = pe2_native_fn("gdi32.dll", "DeleteDC"); dob = pe2_native_fn("gdi32.dll", "DeleteObject"); }
     if (ddc) { uint32_t x = s->dc; ddc(&x); } if (dob) { uint32_t x = s->dcbmp; dob(&x); }
-    s->dc = 0; s->dcbmp = 0; s->dcbits = 0;
+    s->dc = 0; s->dcbmp = 0; s->dcbits = 0; s->uniq++;
     if (s->primary) touched(s);
     return DD_OK;
 }
@@ -550,6 +583,8 @@ NATIVE(ddsimpl, Initialize, 3) { return DD_OK; }
 NATIVE(ddsimpl, IsLost, 1) { return DD_OK; }
 NATIVE(ddsimpl, Lock, 5) {
     ddsurf *s = S(a[0]); uint8_t *ds = P(a[2]); if (!ds || !s->px) return DDERR_INVALIDPARAMS;
+    if (s->gpu_mem) d3d7_finish();
+    if (ops()) fprintf(stderr, "ddraw: Lock %p%s flags %#x\n", s, s->primary ? " (primary)" : "", a[3]);
     fill_desc(s, ds, VER(a[0]) >= 3); ((uint32_t *)ds)[1] |= 0x800;   /* LPSURFACE */
     rc r; uint8_t *p = s->px;
     if (a[1] && rect_of(s, a[1], &r)) p += r.t * s->pitch + r.l * (s->bpp / 8);
@@ -570,7 +605,7 @@ NATIVE(ddsimpl, SetPalette, 2) {
     if (s->primary) { g_last_primary = s; for (int i = 1; i < s->chain_n; i++) s->chain[i]->pal = s->pal; touched(s); }
     return DD_OK;
 }
-NATIVE(ddsimpl, Unlock, 2) { ddsurf *s = S(a[0]); if (s->primary) touched(s); return DD_OK; }
+NATIVE(ddsimpl, Unlock, 2) { ddsurf *s = S(a[0]); s->uniq++; if (s->primary) touched(s); return DD_OK; }
 NATIVE(ddsimpl, UpdateOverlay, 6) { return DDERR_UNSUPPORTED; }
 NATIVE(ddsimpl, UpdateOverlayDisplay, 2) { return DDERR_UNSUPPORTED; }
 NATIVE(ddsimpl, UpdateOverlayZOrder, 3) { return DDERR_UNSUPPORTED; }

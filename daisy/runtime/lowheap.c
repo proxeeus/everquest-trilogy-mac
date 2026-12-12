@@ -96,11 +96,22 @@ uint32_t pages_alloc(uint32_t size) {
     return a;   /* fresh from the reservation or zeroed on free, so always zero */
 }
 
+/* Zero whole Windows pages (4 KB) by remapping. This Mac's pages are 16 KB on Apple silicon: mapping over a run that
+   does not start and end on a host page fails, or clears its neighbours, which are still in use. So only the whole
+   host pages inside the run are remapped, and the rest is cleared by hand. */
+void pe2_zero_pages(uint32_t addr, uint32_t size) {
+    uint32_t hp = (uint32_t)getpagesize() - 1, lo = (addr + hp) & ~hp, hi = (addr + size) & ~hp;
+    if (lo != addr || hi != addr + size) mprotect(P(addr & ~hp), ((addr + size + hp) & ~hp) - (addr & ~hp), PROT_READ | PROT_WRITE);
+    if (hi <= lo) { memset(P(addr), 0, size); return; }
+    memset(P(addr), 0, lo - addr); memset(P(hi), 0, addr + size - hi);
+    mmap(P(lo), hi - lo, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+}
+
 void pages_free(uint32_t addr, uint32_t size) {
     if (!size || size > MAX_ALLOC || addr < PE2_HEAP_LO || addr + size > PE2_HEAP_HI || addr + size < addr) return;
     size = (size + 0xfff) & ~0xfffu;
     /* zero by remapping, so the next pages_alloc hands out zeroed memory */
-    mmap(P(addr), size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+    pe2_zero_pages(addr, size);
     pthread_mutex_lock(&g_lock);
     uint32_t i = 0;
     while (i < g_nfree && g_free[i].start < addr) i++;

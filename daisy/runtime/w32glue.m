@@ -604,7 +604,7 @@ extern uint32_t pe2_exe_base;
 uint8_t *w64_teb(void) { return pe2_teb; }
 
 uint64_t w32_invoke(w32_desc *d, uint32_t *a) {
-    if (!g_mainmod.base) g_mainmod.base = pe2_exe_base;
+    if (!g_mainmod.base) g_mainmod.base = (uint64_t)(uintptr_t)P(pe2_exe_base);   /* a host pointer: the resource code reads through it */
     const struct w32_conv *c = d->conv; uint64_t x[16] = {0}; int s = 0, need = 0;
     for (int i = 0; i < c->np; i++) {
         uint32_t v = a[s++];
@@ -1010,7 +1010,7 @@ NATIVE(gdi32, GetNearestPaletteIndex, 2) {
 }
 static struct { uint32_t dc, pal; } g_dcpal[256];
 NATIVE(gdi32, SelectPalette, 3) {
-    static uint32_t def; if (!def) { gpal *d = pal_new(20); def = A32(d); }   /* the default palette: the 20 static colours' slots */
+    static uint32_t def; if (!def) { extern const uint32_t w64_stdpal[20]; gpal *d = pal_new(20); for (int i = 0; i < 20; i++) memcpy(d->e[i], &w64_stdpal[i], 3); def = A32(d); }   /* the default palette: the 20 static colours' slots */
     int f = -1; for (int i = 0; i < 256; i++) { if (g_dcpal[i].dc == a[0]) { uint32_t o = g_dcpal[i].pal; g_dcpal[i].pal = a[1]; return o; } if (!g_dcpal[i].dc && f < 0) f = i; }
     if (f >= 0) { g_dcpal[f].dc = a[0]; g_dcpal[f].pal = a[1]; }
     return def;

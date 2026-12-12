@@ -742,6 +742,12 @@ fixres pe2_fix_target(uint32_t orig, uint64_t from) {
     return (fixres){neu, 0};
 }
 uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
+    /* a Windows function handed over as the program's own: EverQuest's login registers a window class whose procedure
+       is DefWindowProcA itself */
+    if (orig >= PE2_STUBS && orig < PE2_STUBS + PE2_STUBS_SZ) {
+        pe2_fn nf = pe2_native_at(orig);
+        if (nf) { uint32_t a[16] = {0}; memcpy(a, args, 4 * (n < 16 ? n : 16)); return nf(a); }
+    }
     uint32_t neu = orig >= g_text_lo && orig < g_text_hi ? orig : code_at(orig), ecx = 0, self = 0;
     uint32_t a2[16];
     if (!neu && (neu = thunk_target(orig, &ecx, &self)) && self && n >= 1 && n <= 16) { memcpy(a2, args, 4 * n); a2[0] = self; args = a2; }

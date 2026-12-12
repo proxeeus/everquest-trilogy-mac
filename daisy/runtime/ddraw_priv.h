@@ -1,0 +1,55 @@
+/* DirectDraw objects shared by runtime/ddraw.m (surfaces, 2D) and runtime/d3d7.m (Direct3D 7 drawing on them). */
+#pragma once
+#import <Cocoa/Cocoa.h>
+#import <QuartzCore/QuartzCore.h>
+#import <IOSurface/IOSurface.h>
+#include "pe2.h"
+#include <pthread.h>
+
+typedef struct ddobj { int ref; uint32_t ifc[5]; } ddobj;   /* the wrapper handed out for each interface version */
+typedef struct ddpal { ddobj o; uint32_t bgra[256]; uint8_t raw[256 * 4]; uint32_t caps; } ddpal;
+typedef struct ddclip { ddobj o; uint32_t hwnd; } ddclip;
+struct dddev;
+typedef struct ddsurf {
+    ddobj o; struct dddev *dd;
+    int w, h, bpp, pitch; uint32_t caps, caps2; uint8_t *px;
+    uint32_t rmask, gmask, bmask, amask;
+    int has_srckey, has_dstkey; uint32_t srckey_lo, srckey_hi, dstkey_lo, dstkey_hi;
+    ddpal *pal; ddclip *clip;
+    struct ddsurf *back;          /* the flip chain (the primary's first back buffer), or an attached z-buffer */
+    struct ddsurf *zbuf;
+    struct ddsurf *mip; int mips; /* the next smaller level, and how many levels there are from here on */
+    int primary, chain_n; struct ddsurf **chain;   /* the primary owns its chain: [0] = front */
+    uint32_t dc, dcbmp; uint8_t *dcbits;            /* GetDC */
+    uint32_t uniq;
+    int zbits;                    /* a z-buffer's depth */
+    /* drawing (d3d7.m) */
+    int gpu_mem; uint8_t *px_base;   /* pixels on a page of their own, which the GPU draws into directly */
+    void *rt;                     /* id<MTLTexture> over px: moves with px when the chain flips */
+    void *tex; uint32_t tex_uniq; /* id<MTLTexture> copied from this texture's levels, and the state it was made from */
+    void *depth; int depth_w, depth_h;   /* a z-buffer's id<MTLTexture> */
+} ddsurf;
+typedef struct dddev {
+    ddobj o; uint32_t hwnd, coop; int mw, mh, mbpp, mode_set;
+    ddsurf *primary;
+    /* showing frames */
+    CALayer *ly; NSView *view; IOSurfaceRef ring[3]; int rw, rh, rcur; uint64_t last_show; int dirty;
+    dispatch_source_t timer; pthread_mutex_t mu;
+} dddev;
+
+static inline void *IMPL(uint32_t obj) { uint64_t p; memcpy(&p, (uint32_t *)P(obj) + CO_RES, 8); return (void *)(uintptr_t)p; }
+static inline int VER(uint32_t obj) { return (int)((uint32_t *)P(obj))[CO_KIND]; }
+static inline uint32_t ifc(ddobj *o, uint32_t vt, int slot) {
+    if (!o->ifc[slot]) { uint32_t *w = com_new(vt, 32); uint64_t p = (uint64_t)(uintptr_t)o; memcpy(w + CO_RES, &p, 8); w[CO_KIND] = (uint32_t)slot; o->ifc[slot] = A32(w); }
+    return o->ifc[slot];
+}
+
+/* ddraw.m */
+uint32_t dd_surface7(ddsurf *s);                      /* its IDirectDrawSurface7, no reference added */
+uint32_t dd_device7(dddev *d);                        /* its IDirectDraw7, no reference added */
+uint32_t dd_px_to_bgra(const ddsurf *s, uint32_t v);  /* a pixel as 0xAARRGGBB, alpha kept */
+
+/* d3d7.m */
+uint32_t d3d7_interface(dddev *d);                    /* IDirect3D7, a reference added */
+void     d3d7_finish(void);                           /* wait for all drawing: before the CPU touches a target's pixels */
+void     d3d7_forget(ddsurf *s);                      /* a surface's pixels are going away */

@@ -22,7 +22,9 @@
 extern uint8_t *pe2_mem;
 extern uint64_t pe2_img_lo, pe2_img_hi;
 uint32_t pe2_a32_bad(const void *p);
-#define P(x)   ((void *)(pe2_mem + (uint32_t)(x)))
+/* a guest NULL is a host NULL, as it is on x86-64: natives test optional arguments with `if (p)` */
+static inline void *pe2_p(uint32_t x) { return x ? pe2_mem + x : 0; }
+#define P(x)   pe2_p((uint32_t)(x))
 static inline uint32_t pe2_a32(const void *p) {
     uint64_t a = (uint64_t)(uintptr_t)p;
     if (a - (uint64_t)(uintptr_t)pe2_mem < 0x100000000ull) return (uint32_t)a;
@@ -101,6 +103,7 @@ void    *lo_realloc(void *p, uint32_t size, int zero);
 uint32_t lo_size(void *p);
 uint32_t pages_alloc(uint32_t size);             /* page-aligned, zeroed; 0 on failure */
 void     pages_free(uint32_t addr, uint32_t size);
+void     pe2_zero_pages(uint32_t addr, uint32_t size);   /* whole 4 KB pages, whatever the host page size */
 void     pe2_claim(uint32_t lo, uint32_t hi);
 char    *lo_strdup(const char *s);
 

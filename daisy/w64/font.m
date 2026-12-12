@@ -39,10 +39,76 @@ static int font_path(const char *w, char *o, int n) { return w64_hpath(w, o, n) 
 extern int w64_plugin_mode;
 G(AddFontResourceExW, int, const uint16_t *f, uint32_t fl, void *r) { (void)fl; (void)r; if (!f || !w64_plugin_mode) return 0; char w[1024], h[2048]; int i = 0; for (; f[i] && i < 1023; i++) w[i] = f[i] < 128 ? (char)f[i] : '_'; w[i] = 0; return font_path(w, h, sizeof h) && add_font_file(h); }
 G(AddFontResourceW, int, const uint16_t *f) { return w_gdi32_AddFontResourceExW(f, 0, NULL); }
-G(CreateFontIndirectW, void *, const uint8_t *l) { int32_t v[5]; memcpy(v, l, 20); return mkfont(v[0], v[4], l[20], (const uint16_t *)(l + 28)); }
-G(CreateFontIndirectA, void *, const uint8_t *l) { int32_t v[5]; memcpy(v, l, 20); uint16_t f[32] = {0}; for (int i = 0; i < 31 && l[28 + i]; i++) f[i] = l[28 + i]; return mkfont(v[0], v[4], l[20], f); }
-G(CreateFontW, void *, int h, int w, int e, int o, int wt, uint32_t it, uint32_t u, uint32_t s, uint32_t cs, uint32_t op, uint32_t cp, uint32_t q, uint32_t pf, const uint16_t *f) { return mkfont(h, wt, it != 0, f); }
-G(CreateFontA, void *, int h, int w, int e, int o, int wt, uint32_t it, uint32_t u, uint32_t s, uint32_t cs, uint32_t op, uint32_t cp, uint32_t q, uint32_t pf, const char *c) { uint16_t f[32] = {0}; for (int i = 0; c && i < 31 && c[i]; i++) f[i] = (uint8_t)c[i]; return mkfont(h, wt, it != 0, f); }
+/* ---- fonts the way Windows sizes and draws them
+   A height above zero is the height of a line, and Windows takes the largest size whose line fits it, by the VDMX table
+   in the font: Arial asked for at 20 is drawn at 17 pixels an em, not 18, where its strokes turn two pixels wide. Letter
+   widths are whole pixels, as the font's own instructions make them (what hdmx lists). With smoothing off the shapes
+   are theirs too. FreeType runs those instructions; Core Text does so only in part (at 8 pixels an em, EverQuest's
+   smallest text, four fifths of Arial came out different). Built without it, Core Text's shapes and widths are used. */
+static int be16(const uint8_t *p) { return (int16_t)(p[0] << 8 | p[1]); }
+static int vdmx(CTFontRef c, int want, int by_height, int *asc, int *desc) {   /* the size for a line of this height (or this size), and its line */
+    CFDataRef d = CTFontCopyTable(c, kCTFontTableVDMX, kCTFontTableOptionNoOptions); if (!d) return 0; const uint8_t *p = CFDataGetBytePtr(d); long n = CFDataGetLength(d); int best = 0;
+    if (n > 6) { int nr = be16(p + 4); for (int i = 0; i < nr && !best; i++) { const uint8_t *r = p + 6 + 4 * i; if (6 + 4 * i + 4 > n || !((r[1] == 1 && r[2] <= 1 && r[3] >= 1) || (!r[1] && !r[2] && !r[3]))) continue;
+        long o = (uint16_t)be16(p + 6 + 4 * nr + 2 * i); if (o + 4 > n) continue; int m = (uint16_t)be16(p + o);
+        for (int k = 0; k < m && o + 4 + 6 * k + 6 <= n; k++) { const uint8_t *e = p + o + 4 + 6 * k; int y = (uint16_t)be16(e), A = be16(e + 2), B = -be16(e + 4); if (by_height ? A + B <= want : y == want) { best = y; *asc = A; *desc = B; } } } }
+    CFRelease(d); return best;
+}
+#ifdef DAISY_FREETYPE
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include FT_MODULE_H
+static pthread_mutex_t g_ftm = PTHREAD_MUTEX_INITIALIZER;
+static FT_Face ft_face(const gobj *o) {   /* called with g_ftm held */
+    static FT_Library lib; static int tried; if (!tried) { tried = 1; if (FT_Init_FreeType(&lib)) lib = 0; else { FT_UInt v = 35; FT_Property_Set(lib, "truetype", "interpreter-version", &v); } }   /* 35: the rules of Windows' black and white text */
+    if (!lib) return 0; CFURLRef u = CTFontCopyAttribute(o->ct, kCTFontURLAttribute); CFStringRef ps = CTFontCopyPostScriptName(o->ct); char f[1024] = "", nm[128] = ""; FT_Face r = 0;
+    if (u) { CFURLGetFileSystemRepresentation(u, true, (UInt8 *)f, sizeof f); CFRelease(u); } if (ps) { CFStringGetCString(ps, nm, sizeof nm, kCFStringEncodingUTF8); CFRelease(ps); }
+    for (int i = 0, n = 1; f[0] && i < n; i++) { FT_Face t; if (FT_New_Face(lib, f, i, &t)) break; n = (int)t->num_faces; const char *q = FT_Get_Postscript_Name(t); if (n == 1 || (q && !strcmp(q, nm))) { r = t; break; } FT_Done_Face(t); }
+    if (r && (!FT_IS_SFNT(r) || FT_Set_Pixel_Sizes(r, 0, (FT_UInt)o->ppem))) { FT_Done_Face(r); r = 0; } return r;
+}
+/* the glyph at the font's size, as black and white pixels; 0 when FreeType cannot */
+static FT_GlyphSlot ft_glyph(gobj *o, CGGlyph g, int render) { FT_Face f = o->ftf; if (!f || FT_Load_Glyph(f, g, FT_LOAD_TARGET_MONO | (render ? FT_LOAD_RENDER : 0))) return 0; return f->glyph; }
+static int ft_adv(gobj *o, CGGlyph g) {
+    if (!o->ftf) return -1; if (!o->fadv) { int16_t *t = malloc(65536 * 2); for (int i = 0; i < 65536; i++) t[i] = -1; o->fadv = t; }
+    if (o->fadv[g] < 0) { pthread_mutex_lock(&g_ftm); FT_GlyphSlot s = ft_glyph(o, g, 0); o->fadv[g] = s ? (int16_t)(s->advance.x >> 6) : (int16_t)lround(CTFontGetAdvancesForGlyphs(o->ct, kCTFontOrientationHorizontal, &g, NULL, 1)); pthread_mutex_unlock(&g_ftm); } return o->fadv[g];
+}
+/* one glyph in the text colour: its runs of pixels, through the same fill that clips everything else */
+static void ft_draw(gdc *d, gobj *o, CGGlyph g, int x, int base, const int32_t *clip) {
+    pthread_mutex_lock(&g_ftm); FT_GlyphSlot s = ft_glyph(o, g, 1); gobj ink = {2}; ink.color = d->text;
+    if (s) for (int j = 0; j < (int)s->bitmap.rows; j++) { const uint8_t *r = s->bitmap.buffer + j * s->bitmap.pitch; int y = base - s->bitmap_top + j; if (clip && (y < clip[1] || y >= clip[3])) continue;
+        for (int i = 0, w = (int)s->bitmap.width; i < w; i++) if (r[i >> 3] & (0x80 >> (i & 7))) { int e = i + 1; while (e < w && r[e >> 3] & (0x80 >> (e & 7))) e++; int a = x + s->bitmap_left + i, b = x + s->bitmap_left + e; if (clip) { if (a < clip[0]) a = clip[0]; if (b > clip[2]) b = clip[2]; } if (b > a) w64_rop_fill(d, a, y, b - a, 1, &ink, 0xf00021); i = e; } }
+    pthread_mutex_unlock(&g_ftm);
+}
+#else
+static int ft_adv(gobj *o, CGGlyph g) { (void)o; (void)g; return -1; }
+static void ft_draw(gdc *d, gobj *o, CGGlyph g, int x, int base, const int32_t *clip) { (void)d; (void)o; (void)g; (void)x; (void)base; (void)clip; }
+#endif
+static gobj *quality(gobj *o, uint32_t q) {
+    if (!o) return o; int a = 0, b = 0, pp = o->height < 0 ? -o->height : 0;
+    if (pp) { if (!vdmx(o->ct, pp, 0, &a, &b)) { double k = o->em; a = (int)ceil(CTFontGetAscent(o->ct) / k * pp); b = (int)ceil(CTFontGetDescent(o->ct) / k * pp); } }
+    else if (o->height > 0 && !(pp = vdmx(o->ct, o->height, 1, &a, &b))) { double k = (CTFontGetAscent(o->ct) + CTFontGetDescent(o->ct)) / o->em; pp = (int)(o->height / k); if (pp < 1) pp = 1; a = (int)lround(CTFontGetAscent(o->ct) / o->em * pp); b = o->height - a; }
+    if (!pp) { if (q == 3) o->noaa = 1; return o; }
+    CTFontRef r = CTFontCreateCopyWithAttributes(o->ct, pp, NULL, NULL); CFRelease(o->ct); o->ct = (void *)r; o->em = pp; o->ppem = pp; o->asc = a; o->desc = b; o->noaa = q == 3;
+#ifdef DAISY_FREETYPE
+    pthread_mutex_lock(&g_ftm); o->ftf = ft_face(o); pthread_mutex_unlock(&g_ftm);
+#endif
+    return o;
+}
+/* EverQuest's windowed-mode settings carry NoFontShadow=1 ([EQW2] in eqw2.ini): its Windows hook made every
+   CreateFontIndirectA font unsmoothed, because the 3D engine turns each grey edge pixel of a name plate solid */
+static int no_font_shadow(void) {
+#ifdef DAISY_W32
+    static int v = -1; if (v >= 0) return v; v = 0; extern const char *pe2_gamedir_win; char w[300], line[400]; snprintf(w, sizeof w, "%s\\eqw2.ini", pe2_gamedir_win);
+    char *h = win2host(w); FILE *f = h ? fopen(h, "r") : 0; free(h); int in = 0; if (!f) return 0;
+    while (fgets(line, sizeof line, f)) { if (line[0] == '[') in = !strncasecmp(line, "[EQW2]", 6); else if (in && !strncasecmp(line, "NoFontShadow=", 13)) v = atoi(line + 13) != 0; }
+    fclose(f); if (v) fprintf(stderr, "gdi: NoFontShadow=1 in eqw2.ini: fonts are not smoothed\n"); return v;
+#else
+    return 0;
+#endif
+}
+G(CreateFontIndirectW, void *, const uint8_t *l) { int32_t v[5]; memcpy(v, l, 20); return quality(mkfont(v[0], v[4], l[20], (const uint16_t *)(l + 28)), l[26]); }
+G(CreateFontIndirectA, void *, const uint8_t *l) { int32_t v[5]; memcpy(v, l, 20); uint16_t f[32] = {0}; for (int i = 0; i < 31 && l[28 + i]; i++) f[i] = l[28 + i]; return quality(mkfont(v[0], v[4], l[20], f), no_font_shadow() ? 3 : l[26]); }
+G(CreateFontW, void *, int h, int w, int e, int o, int wt, uint32_t it, uint32_t u, uint32_t s, uint32_t cs, uint32_t op, uint32_t cp, uint32_t q, uint32_t pf, const uint16_t *f) { return quality(mkfont(h, wt, it != 0, f), q); }
+G(CreateFontA, void *, int h, int w, int e, int o, int wt, uint32_t it, uint32_t u, uint32_t s, uint32_t cs, uint32_t op, uint32_t cp, uint32_t q, uint32_t pf, const char *c) { uint16_t f[32] = {0}; for (int i = 0; c && i < 31 && c[i]; i++) f[i] = (uint8_t)c[i]; return quality(mkfont(h, wt, it != 0, f), q); }
 static void logfont(const gobj *o, uint8_t *l) { memset(l, 0, 92); int32_t v[5] = {o->height ? o->height : -12, 0, 0, 0, o->weight}; memcpy(l, v, 20); l[20] = o->italic; l[27] = CTFontGetSymbolicTraits(o->ct) & kCTFontTraitMonoSpace ? 0x31 : 0x22; memcpy(l + 28, o->face, 62); }
 static void tm(const gobj *o, uint8_t *t) { int32_t v[11] = {o->asc + o->desc, o->asc, o->desc, o->asc + o->desc - o->em > 0 ? o->asc + o->desc - o->em : 0, o->lead, o->em * 0.5, CTFontGetBoundingBox(o->ct).size.width, o->weight, 0, 96, 96}; UniChar x = 'x'; CGGlyph g; if (CTFontGetGlyphsForCharacters(o->ct, &x, &g, 1)) v[5] = lround(CTFontGetAdvancesForGlyphs(o->ct, kCTFontOrientationHorizontal, &g, NULL, 1)); memset(t, 0, 60); memcpy(t, v, 44); uint16_t c[4] = {32, 0xfffc, 31, 32}; memcpy(t + 44, c, 8); t[52] = o->italic; t[55] = (CTFontGetSymbolicTraits(o->ct) & kCTFontTraitMonoSpace ? 0 : 1) | 2 | 4 | 0x20; }
 G(GetTextMetricsW, int, gdc *d, uint8_t *t) { tm(cur(d), t); return 1; }
@@ -54,13 +120,17 @@ G(GetTextFaceW, int, gdc *d, int n, uint16_t *o) { gobj *f = cur(d); int k = 0; 
 G(EnumFontFamiliesExW, int, gdc *d, const uint8_t *lf, WINAPI64 int (*cb)(const uint8_t *, const uint8_t *, uint32_t, int64_t), int64_t lp, uint32_t fl) { @autoreleasepool { const uint16_t *want = (const uint16_t *)(lf + 28); NSArray *all = want[0] ? @[u16s(want, -1)] : [(NSArray *)CTFontManagerCopyAvailableFontFamilyNames() autorelease]; int r = 1;
     for (NSString *fam in all) { if ([fam hasPrefix:@"."]) continue; if (want[0] && ![[NSFontManager sharedFontManager] availableMembersOfFontFamily:face(fam)].count) continue; uint16_t fc[32] = {0}; NSUInteger k = fam.length > 31 ? 31 : fam.length; [fam getCharacters:fc range:NSMakeRange(0, k)]; for (int bold = 0; bold < (want[0] ? 2 : 1); bold++) { gobj *o = mkfont(-32, bold ? 700 : 400, 0, fc); uint8_t e[348], t[100]; memset(e, 0, 348); logfont(o, e); memcpy(e + 92, fc, 64); const char *st = bold ? "Bold" : "Regular"; for (int i = 0; st[i]; i++) e[220 + 2 * i] = st[i]; const char *sc = "Western"; for (int i = 0; sc[i]; i++) e[284 + 2 * i] = sc[i]; memset(t, 0, 100); tm(o, t); uint32_t nt[4] = {bold ? 0x20 : 0x40, CTFontGetUnitsPerEm(o->ct), CTFontGetUnitsPerEm(o->ct), CTFontGetUnitsPerEm(o->ct) / 2}; memcpy(t + 60, nt, 16); uint32_t sig[6] = {0x3, 0, 0, 0, 0x1, 0}; memcpy(t + 76, sig, 24); r = GCALL(int, cb, 4, W32_LOW(e, sizeof e), W32_LOW(t, sizeof t), 4, lp); CFRelease(o->ct); free(o); if (!r) return r; } } return r; } }
 static int glyphs(gobj *f, const uint16_t *s, int n, CGGlyph *g) { CTFontGetGlyphsForCharacters(f->ct, s, g, n); return n; }
-static int adv(gobj *f, CGGlyph g) { if (g == 0xffff) return 0; return (int)lround(CTFontGetAdvancesForGlyphs(f->ct, kCTFontOrientationHorizontal, &g, NULL, 1)); }
+static int adv(gobj *f, CGGlyph g) { if (g == 0xffff) return 0; int w = ft_adv(f, g); if (w >= 0) return w; return (int)lround(CTFontGetAdvancesForGlyphs(f->ct, kCTFontOrientationHorizontal, &g, NULL, 1)); }
 G(GetGlyphIndicesW, uint32_t, gdc *d, const uint16_t *s, int n, uint16_t *o, uint32_t fl) { glyphs(cur(d), s, n, o); if (fl & 1) for (int i = 0; i < n; i++) if (!o[i]) o[i] = 0xffff; return n; }
 static int ext(gdc *d, const uint16_t *s, int n, int32_t *o) { gobj *f = cur(d); if (n < 0) { n = 0; while (s[n]) n++; } CGGlyph *g = malloc(n * 2 + 2); glyphs(f, s, n, g); int w = 0; for (int i = 0; i < n; i++) w += adv(f, g[i]); free(g); o[0] = w; o[1] = f->asc + f->desc; return 1; }
 G(GetTextExtentPoint32W, int, gdc *d, const uint16_t *s, int n, int32_t *o) { return ext(d, s, n, o); }
 G(GetTextExtentPoint32A, int, gdc *d, const char *s, int n, int32_t *o) { uint16_t *w = malloc(n * 2 + 2); for (int i = 0; i < n; i++) w[i] = (uint8_t)s[i]; int r = ext(d, w, n, o); free(w); return r; }
 G(GetTextExtentExPointW, int, gdc *d, const uint16_t *s, int n, int mx, int32_t *fit, int32_t *dx, int32_t *o) { gobj *f = cur(d); int w = 0, k = 0, done = 0; for (int i = 0; i < n; i++) { CGGlyph g; CTFontGetGlyphsForCharacters(f->ct, &s[i], &g, 1); w += adv(f, g); if (dx) dx[i] = w; if (w <= mx && !done) k = i + 1; else done = 1; } if (fit) *fit = k; o[0] = w; o[1] = f->asc + f->desc; return 1; }
-static void abc(gobj *f, CGGlyph g, int32_t *o) { CGRect r = CTFontGetBoundingRectsForGlyphs(f->ct, kCTFontOrientationHorizontal, &g, NULL, 1); int a = floor(r.origin.x), b = ceil(r.origin.x + r.size.width) - a; if (b < 1) b = 1; o[0] = a; o[1] = b; o[2] = adv(f, g) - a - b; }
+static void abc(gobj *f, CGGlyph g, int32_t *o) {
+#ifdef DAISY_FREETYPE
+    if (f->ftf) { int w = adv(f, g), a = 0, b = 1; pthread_mutex_lock(&g_ftm); FT_GlyphSlot s = ft_glyph(f, g, 1); if (s && s->bitmap.width) { a = s->bitmap_left; b = (int)s->bitmap.width; } pthread_mutex_unlock(&g_ftm); o[0] = a; o[1] = b; o[2] = w - a - b; return; }
+#endif
+    CGRect r = CTFontGetBoundingRectsForGlyphs(f->ct, kCTFontOrientationHorizontal, &g, NULL, 1); int a = floor(r.origin.x), b = ceil(r.origin.x + r.size.width) - a; if (b < 1) b = 1; o[0] = a; o[1] = b; o[2] = adv(f, g) - a - b; }
 G(GetCharABCWidthsI, int, gdc *d, uint32_t first, uint32_t n, const uint16_t *gi, int32_t *o) { for (uint32_t i = 0; i < n; i++) abc(cur(d), gi ? gi[i] : first + i, o + 3 * i); return 1; }
 G(GetCharABCWidthsW, int, gdc *d, uint32_t a, uint32_t z, int32_t *o) { for (uint32_t c = a; c <= z; c++) { UniChar u = c; CGGlyph g; CTFontGetGlyphsForCharacters(cur(d)->ct, &u, &g, 1); abc(cur(d), g, o + 3 * (c - a)); } return 1; }
 G(GetCharABCWidthsFloatW, int, gdc *d, uint32_t a, uint32_t z, float *o) { for (uint32_t c = a; c <= z; c++) { UniChar u = c; CGGlyph g; CTFontGetGlyphsForCharacters(cur(d)->ct, &u, &g, 1); int32_t v[3]; abc(cur(d), g, v); for (int k = 0; k < 3; k++) o[3 * (c - a) + k] = v[k]; } return 1; }

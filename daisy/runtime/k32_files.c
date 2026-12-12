@@ -18,6 +18,11 @@ static int trace(void) { static int t = -1; if (t < 0) t = getenv("PE2_TRACE") !
 
 int file_fd(uint32_t h) { fobj *f = h_get(h, H_FILE); return f ? f->fd : -1; }
 void file_close(uint32_t h) { fobj *f = h_get(h, H_FILE); if (f && f->fd > 2) close(f->fd); }
+uint32_t file_dup(uint32_t h) {
+    fobj *f = h_get(h, H_FILE), *n = calloc(1, sizeof *n); *n = *f; n->path = f->path ? strdup(f->path) : 0; n->wpath = f->wpath ? strdup(f->wpath) : 0;
+    if (f->fd > 2 && (n->fd = dup(f->fd)) < 0) { free(n->path); free(n->wpath); free(n); return 0; }   /* the three standard ones stay what they are */
+    return h_new(H_FILE, n);
+}
 static uint32_t std_handle(int i) {
     if (!g_std[i]) { fobj *f = calloc(1, sizeof *f); f->fd = i; g_std[i] = h_new(H_FILE, f); }
     return g_std[i];

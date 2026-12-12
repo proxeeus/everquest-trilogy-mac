@@ -141,6 +141,7 @@ COM(IDirectInputDevice8A, GetDeviceData, 5) {
         uint8_t sc; int dn; uint32_t t, s;
         while ((out ? n < cap : 1) && pe2_dik_pop(&sc, &dn, &t, &s)) { if (out) EMIT(sc, dn ? 0x80 : 0); else n++; }
     } else {
+        int pe2_eq_mouse(int32_t *dx, int32_t *dy); pe2_eq_mouse(&pe2_mouse_dx, &pe2_mouse_dy);   /* runtime/eqclient.c */
         if (pe2_mouse_dx) { EMIT(0, (uint32_t)pe2_mouse_dx); pe2_mouse_dx = 0; }
         if (pe2_mouse_dy) { EMIT(4, (uint32_t)pe2_mouse_dy); pe2_mouse_dy = 0; }
         if (pe2_mouse_dz) { EMIT(8, (uint32_t)pe2_mouse_dz); pe2_mouse_dz = 0; }
@@ -212,6 +213,9 @@ NATIVE(ole32, CoUninitialize, 0) { return 0; }
 extern uint32_t dxdiag_create(void);
 NATIVE(ole32, CoCreateInstance, 5) {
     uint32_t *g = P(a[0]);
+    if (g[0] == 0x47D4D946 || g[0] == 0x3901CC3F) {   /* CLSID_DirectSound, CLSID_DirectSound8: made here, then Initialize'd */
+        pe2_fn ds = pe2_native_fn("dsound.dll", "DirectSoundCreate"); uint32_t v[3] = {0, a[4], 0}; if (ds) return ds(v);
+    }
     if (g[0] == 0xA65B8071) { *(uint32_t *)P(a[4]) = dxdiag_create(); return 0; }    /* CLSID_DxDiagProvider */
     extern uint32_t pe2_wic_create(void);   /* runtime/wic.m: the imaging factory (CLSID_WICImagingFactory, ...Factory2) */
     extern uint32_t pe2_xaudio2_object(const uint32_t *g);   /* runtime/xaudio32.c: XAudio2 2.0-2.7 */

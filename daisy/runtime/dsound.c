@@ -53,6 +53,8 @@ static float g_lpos[3], g_lfront[3] = {0, 0, 1}, g_ltop[3] = {0, 1, 0}, g_rollof
 static uint32_t g_l3d_obj;
 static AudioQueueRef g_aq;
 static int g_started;
+static uint64_t g_played;                    /* frames mixed since the start */
+static uint32_t g_pfreq = OUT_RATE; static uint16_t g_pch = 2, g_pbits = 16;   /* the primary buffer's format, as the program set it */
 extern uint64_t pe2_set_event_native(gp h);
 
 static dsbuf *B(uint32_t obj) { uint64_t p; memcpy(&p, (uint32_t *)P(obj) + CO_RES, 8); return (dsbuf *)(uintptr_t)p; }
@@ -68,6 +70,11 @@ static float sample_at(dsbuf *b, uint32_t frame, int ch) {
     if (off + b->bits / 8 > b->size) return 0;
     return b->bits == 16 ? *(int16_t *)(b->data + off) / 32768.0f : (b->data[off] - 128) / 128.0f;
 }
+static float cubic(dsbuf *b, uint32_t fm, uint32_t f0, uint32_t f1, uint32_t f2, int ch, float t) {
+    if (t == 0) return sample_at(b, f0, ch);
+    float m = sample_at(b, fm, ch), x = sample_at(b, f0, ch), y = sample_at(b, f1, ch), z = sample_at(b, f2, ch);
+    return x + 0.5f * t * (y - m + t * (2 * m - 5 * x + 4 * y - z + t * (3 * (x - y) + z - m)));
+}
 static void mix(float *out, uint32_t frames) {
     memset(out, 0, frames * 2 * sizeof(float));
     pthread_mutex_lock(&g_mix);
@@ -81,14 +88,17 @@ static void mix(float *out, uint32_t frames) {
             float rel[3];
             if (b->mode3d == 1) memcpy(rel, b->p3, 12);   /* head relative */
             else for (int i = 0; i < 3; i++) rel[i] = b->p3[i] - g_lpos[i];
-            float dist = sqrtf(rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]) * g_distfac;
+            /* positions and ranges are both in the program's own units, so the distance factor (metres in one of them)
+               has no part in how loud a sound is, only in Doppler shift. Applied here to the distance alone, with
+               EverQuest's 0.3 it brought every sound more than three times nearer */
+            float dist = sqrtf(rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2]), away = dist;
             float md = b->minDist > 0 ? b->minDist : 1.0f;
             if (dist > b->maxDist && b->maxDist > 0) dist = b->maxDist;
             float att = dist <= md ? 1.0f : md / (md + g_rolloff * (dist - md));
             /* right = top x front (left-handed D3D space) */
             float rx = g_ltop[1] * g_lfront[2] - g_ltop[2] * g_lfront[1], ry = g_ltop[2] * g_lfront[0] - g_ltop[0] * g_lfront[2], rz = g_ltop[0] * g_lfront[1] - g_ltop[1] * g_lfront[0];
             float rl = sqrtf(rx * rx + ry * ry + rz * rz); if (rl > 0) { rx /= rl; ry /= rl; rz /= rl; }
-            float side = dist > 1e-3f ? (rel[0] * rx + rel[1] * ry + rel[2] * rz) / (dist / g_distfac) : 0.0f;
+            float side = away > 1e-3f ? (rel[0] * rx + rel[1] * ry + rel[2] * rz) / away : 0.0f; if (side > 1) side = 1; else if (side < -1) side = -1;
             float l = sqrtf(0.5f * (1.0f - side)), r = sqrtf(0.5f * (1.0f + side));
             gl *= att * l * 1.41421356f; gr *= att * r * 1.41421356f;
         }
@@ -100,9 +110,9 @@ static void mix(float *out, uint32_t frames) {
                 if (b->looping) { fpos -= nframes; f0 = (uint32_t)fpos; if (f0 >= nframes) { fpos = 0; f0 = 0; } }
                 else { b->playing = 0; break; }
             }
-            float t = (float)(fpos - f0); uint32_t f1 = f0 + 1 < nframes ? f0 + 1 : (b->looping ? 0 : f0);
-            float L = sample_at(b, f0, 0) * (1 - t) + sample_at(b, f1, 0) * t;
-            float R = b->channels > 1 ? sample_at(b, f0, 1) * (1 - t) + sample_at(b, f1, 1) * t : L;
+            float t = (float)(fpos - f0);
+            uint32_t f1 = f0 + 1 < nframes ? f0 + 1 : (b->looping ? f0 + 1 - nframes : f0), f2 = f0 + 2 < nframes ? f0 + 2 : (b->looping && nframes > 1 ? f0 + 2 - nframes : f1), fm = f0 ? f0 - 1 : (b->looping ? nframes - 1 : 0);
+            float L = cubic(b, fm, f0, f1, f2, 0, t), R = b->channels > 1 ? cubic(b, fm, f0, f1, f2, 1, t) : L;
             out[2 * i] += L * gl; out[2 * i + 1] += R * gr;
             fpos += step;
         }
@@ -118,6 +128,11 @@ static void mix(float *out, uint32_t frames) {
     }
     pthread_mutex_unlock(&g_mix);
     for (uint32_t i = 0; i < frames * 2; i++) out[i] = out[i] > 1 ? 1 : out[i] < -1 ? -1 : out[i];
+    g_played += frames;
+    { static FILE *df; static int t; if (!t) { t = 1; const char *n = getenv("PE2_SND_DUMP"); if (n) df = fopen(n, "wb"); } if (df) fwrite(out, 8, frames, df); }   /* what was played: 44.1 kHz stereo floats */
+    static int lv = -1; if (lv < 0) lv = getenv("PE2_TRACE_SND") != 0;   /* the loudest sample of each second, and what plays */
+    if (lv) { static float pk; static uint32_t n; for (uint32_t i = 0; i < frames * 2; i++) if (fabsf(out[i]) > pk) pk = fabsf(out[i]);
+        if ((n += frames) >= OUT_RATE) { int c = 0, a = 0; pthread_mutex_lock(&g_mix); for (dsbuf *b = g_bufs; b; b = b->next) { a++; c += b->playing && !b->primary; } pthread_mutex_unlock(&g_mix); fprintf(stderr, "dsound: peak %.3f, %d of %d buffers playing\n", pk, c, a); pk = 0; n = 0; } }
 }
 static void aq_cb(void *ud, AudioQueueRef q, AudioQueueBufferRef buf) {
     (void)ud;
@@ -182,7 +197,7 @@ NATIVE_ORD(dsound, DirectSoundCaptureCreate, 6, 3) { return 0x88780078u; }
 NATIVE_ORD(dsound, DirectSoundCaptureEnumerateA, 7, 2) { return DS_OK; }
 NATIVE_ORD(dsound, GetDeviceID, 9, 2) { memset(P(a[1]), 0, 16); return DS_OK; }
 
-COM(IDirectSound8, QueryInterface, 3) { PUTOBJ(a[2], a[0]); return DS_OK; }
+COM(IDirectSound8, QueryInterface, 3) { ((uint32_t *)P(a[0]))[CO_REF]++; PUTOBJ(a[2], a[0]); return DS_OK; }
 COM(IDirectSound8, AddRef, 1) { return ++((uint32_t *)P(a[0]))[CO_REF]; }
 COM(IDirectSound8, Release, 1) { uint32_t *o = P(a[0]); return o[CO_REF] ? --o[CO_REF] : 0; }
 COM(IDirectSound8, SetCooperativeLevel, 3) { return DS_OK; }
@@ -214,6 +229,7 @@ COM(IDirectSound8, CreateSoundBuffer, 4) {
     b->primary = primary;
     if (primary) { b->channels = 2; b->bits = 16; b->freq = b->base_freq = OUT_RATE; }
     if (!primary && (!b->channels || (b->bits != 8 && b->bits != 16))) fprintf(stderr, "dsound: buffer format %u ch %u bit not mixed\n", b->channels, b->bits);
+    if (getenv("PE2_TRACE_SND")) fprintf(stderr, "dsound: buffer %p flags %#x %u bytes %u Hz %u ch %u bit\n", (void *)b, flags, size, b->freq, b->channels, b->bits);
     PUTOBJ(a[2], b->obj);
     return DS_OK;
 }
@@ -228,12 +244,13 @@ COM(IDirectSound8, DuplicateSoundBuffer, 3) {
 }
 
 /* ---------------- IDirectSoundBuffer8 ---------------- */
+static int snd_trace(void) { static int t = -1; if (t < 0) t = getenv("PE2_TRACE_SND") != 0; return t; }
 static int guid_is(gp g, uint32_t d0) { return *(uint32_t *)P(g) == d0; }
 COM(IDirectSoundBuffer8, QueryInterface, 3) {
     dsbuf *b = B(a[0]);
     if (guid_is(a[1], 0x279AFA86)) {                       /* IID_IDirectSound3DBuffer */
         if (!b->obj3d) b->obj3d = wrap(vt_3db, b);
-        PUTOBJ(a[2], b->obj3d); return DS_OK;
+        b->ref++; PUTOBJ(a[2], b->obj3d); return DS_OK;
     }
     if (guid_is(a[1], 0x279AFA84)) {                       /* IID_IDirectSound3DListener */
         if (!g_l3d_obj) g_l3d_obj = wrap(vt_3dl, b);
@@ -241,7 +258,7 @@ COM(IDirectSoundBuffer8, QueryInterface, 3) {
     }
     if (guid_is(a[1], 0xB0210783)) {                       /* IID_IDirectSoundNotify */
         if (!b->objnot) b->objnot = wrap(vt_not, b);
-        PUTOBJ(a[2], b->objnot); return DS_OK;
+        b->ref++; PUTOBJ(a[2], b->objnot); return DS_OK;
     }
     if (guid_is(a[1], 0x6825A449) || guid_is(a[1], 0x279AFA85)) { PUTOBJ(a[2], a[0]); b->ref++; return DS_OK; }  /* IDirectSoundBuffer8 / Buffer */
     PUTOBJ(a[2], 0);
@@ -267,7 +284,8 @@ COM(IDirectSoundBuffer8, GetCurrentPosition, 3) {
     return DS_OK;
 }
 COM(IDirectSoundBuffer8, GetFormat, 4) {
-    dsbuf *b = B(a[0]); uint8_t w[18] = {0};
+    dsbuf *b = B(a[0]), pri; uint8_t w[18] = {0};
+    if (b->primary) { pri = *b; pri.channels = g_pch; pri.bits = g_pbits; pri.base_freq = g_pfreq; b = &pri; }
     *(uint16_t *)w = 1; *(uint16_t *)(w + 2) = b->channels; *(uint32_t *)(w + 4) = b->base_freq;
     *(uint16_t *)(w + 12) = b->channels * b->bits / 8; *(uint32_t *)(w + 8) = b->base_freq * *(uint16_t *)(w + 12); *(uint16_t *)(w + 14) = b->bits;
     if (a[1]) memcpy(P(a[1]), w, a[2] < 18 ? a[2] : 18);
@@ -295,12 +313,20 @@ COM(IDirectSoundBuffer8, Lock, 8) {
 COM(IDirectSoundBuffer8, Unlock, 5) { return DS_OK; }
 COM(IDirectSoundBuffer8, Play, 4) {
     dsbuf *b = B(a[0]);
+    if (snd_trace()) {
+        float d[3]; for (int i = 0; i < 3; i++) d[i] = b->p3[i] - (b->mode3d == 1 ? 0 : g_lpos[i]);
+        fprintf(stderr, "dsound: play %p %u bytes %u Hz %u ch %u bit flags %#x loop %u at %.0f vol %d time %.2f mode %u away %.1f range %.1f to %.0f again %d\n", (void *)b, b->size, b->freq, b->channels, b->bits, b->flags, a[3] & 1, b->pos, b->volume, g_played / (double)OUT_RATE, b->mode3d, sqrtf(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), b->minDist, b->maxDist, b->playing);
+    }
     pthread_mutex_lock(&g_mix); b->playing = 1; b->looping = a[3] & 1; if (b->pos >= b->size) b->pos = 0; pthread_mutex_unlock(&g_mix);
     return DS_OK;
 }
-COM(IDirectSoundBuffer8, Stop, 1) { dsbuf *b = B(a[0]); pthread_mutex_lock(&g_mix); b->playing = 0; pthread_mutex_unlock(&g_mix); return DS_OK; }
+COM(IDirectSoundBuffer8, Stop, 1) { dsbuf *b = B(a[0]); if (snd_trace() && b->playing) fprintf(stderr, "dsound: stop %p at %.0f of %u\n", (void *)b, b->pos, b->size); pthread_mutex_lock(&g_mix); b->playing = 0; pthread_mutex_unlock(&g_mix); return DS_OK; }
 COM(IDirectSoundBuffer8, SetCurrentPosition, 2) { dsbuf *b = B(a[0]); pthread_mutex_lock(&g_mix); b->pos = b->size ? a[1] % b->size : 0; pthread_mutex_unlock(&g_mix); return DS_OK; }
-COM(IDirectSoundBuffer8, SetFormat, 2) { return DS_OK; }
+COM(IDirectSoundBuffer8, SetFormat, 2) { if (snd_trace() && a[1]) { const uint8_t *w = P(a[1]); fprintf(stderr, "dsound: %p SetFormat %u Hz %u ch %u bit\n", (void *)B(a[0]), *(uint32_t *)(w + 4), *(uint16_t *)(w + 2), *(uint16_t *)(w + 14)); }
+    /* Miles sets the primary to its own rate, asks what it got, and makes its music buffer in that: told 44.1 kHz when
+       it had set 22 kHz, it played every sample twice, a harsh edge on all of EverQuest's music */
+    if (B(a[0])->primary && a[1]) { const uint8_t *w = P(a[1]); uint32_t f = *(uint32_t *)(w + 4); uint16_t c = *(uint16_t *)(w + 2), t = *(uint16_t *)(w + 14); if (f >= 4000 && f <= 192000 && (c == 1 || c == 2) && (t == 8 || t == 16)) { g_pfreq = f; g_pch = c; g_pbits = t; } }
+    return DS_OK; }
 COM(IDirectSoundBuffer8, SetVolume, 2) { B(a[0])->volume = (int32_t)a[1]; return DS_OK; }
 COM(IDirectSoundBuffer8, SetPan, 2) { B(a[0])->pan = (int32_t)a[1]; return DS_OK; }
 COM(IDirectSoundBuffer8, SetFrequency, 2) { dsbuf *b = B(a[0]); b->freq = a[1] ? a[1] : b->base_freq; return DS_OK; }

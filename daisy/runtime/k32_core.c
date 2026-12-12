@@ -86,7 +86,7 @@ NATIVE(kernel32, VirtualFree, 3) {
     }
     pthread_mutex_unlock(&g_vl);
     uint32_t s = a[0] & ~0xfffu, n = (a[1] + (a[0] & 0xfff) + 0xfff) & ~0xfffu;   /* MEM_DECOMMIT: zero it */
-    mmap(P(s), n, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0);
+    pe2_zero_pages(s, n);
     return 1;
 }
 /* A program that hooks another module patches its machine code: make 4 bytes writable, write a jump, restore the
@@ -509,6 +509,16 @@ NATIVE(kernel32, SwitchToThread, 0) { sched_yield(); return 1; }
 NATIVE(kernel32, DuplicateHandle, 7) {
     uint32_t src = a[1];
     if (src == 0xfffffffe) { wobj *o = calloc(1, sizeof *o); o->teb = pe2_teb; o->ts = pe2_ts_self(); o->exitcode = 259; src = h_new(H_THREAD, o); }
+    else if (h_type(src)) {
+        /* a handle of its own to the same object: closing either leaves the other open, and two handles to a file share
+           its position. Given the same handle back, EverQuest's archive reader (it copies its reader, then drops the
+           first) closed the file under the copy: every read after the first 8 KB failed, and each longer sound was that
+           first third of a second over and over */
+        uint32_t file_dup(uint32_t h); int t = h_type(src); uint32_t h = t == H_FILE ? file_dup(src) : h_new(t, h_get(src, 0));
+        if (!h) { set_last_error(4); return 0; }                            /* ERROR_TOO_MANY_OPEN_FILES */
+        if (a[6] & 1) { if (t == H_FILE) { extern void file_close(uint32_t); file_close(src); } h_close(src); }   /* DUPLICATE_CLOSE_SOURCE */
+        src = h;
+    }
     if (a[3]) *(uint32_t *)P(a[3]) = src;
     return 1;
 }

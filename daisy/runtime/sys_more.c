@@ -758,26 +758,29 @@ NATIVE(kernel32, CreateFileMappingW, 6) {
 }
 NATIVE(kernel32, CreateFileMappingA, 6) { return n_kernel32_CreateFileMappingW(a); }
 #include <sys/mman.h>
-static struct { uint32_t addr, size; } g_views[256]; static pthread_mutex_t g_vm = PTHREAD_MUTEX_INITIALIZER;
+static struct { uint32_t addr, size, raw, rawsz; } g_views[256];   /* raw: what was allocated, wider than the view where host pages are 16 KB */ static pthread_mutex_t g_vm = PTHREAD_MUTEX_INITIALIZER;
 NATIVE(kernel32, MapViewOfFile, 5) {
     fmap *m = h_get(a[0], H_MAPPING); if (!m) { set_last_error(6); return 0; }
     /* (mapping, access, offset high, offset low, bytes). The offset was read from (access, high): FILE_MAP_READ made
        every view start 16 GB into the file, past its end, so a view read as zeros (WinMerge showed NULs for text) */
     uint64_t off = (uint64_t)a[2] << 32 | a[3]; if (off >= m->size && m->size) { set_last_error(5); return 0; } uint32_t n = a[4] ? a[4] : m->size - (uint32_t)off;
-    uint32_t sz = (n + 0xfff) & ~0xfffu, addr = pages_alloc(sz); if (!addr) { set_last_error(8); return 0; }
+    uint32_t sz = (n + 0xfff) & ~0xfffu, hp = (uint32_t)getpagesize() - 1, rawsz = hp > 0xfff ? ((sz + hp) & ~hp) + hp + 1 : sz, raw = pages_alloc(rawsz), addr = (raw + hp) & ~hp; if (!raw) { set_last_error(8); return 0; }
     int prot = PROT_READ | ((m->prot == 4 || m->prot == 8 || m->prot == 0x40) ? PROT_WRITE : 0) | (m->prot >= 0x10 ? PROT_EXEC : 0);
     if (m->fd >= 0) {
         /* only the pages the file really has come from the file: on macOS a mapped page past a file's end faults
            (SIGBUS, TrackMania Nations Forever reading resource.pak). Past it stays zero memory, as Windows gives. */
         struct stat st; uint64_t fsz = fstat(m->fd, &st) ? 0 : (uint64_t)st.st_size;
         uint32_t fpart = fsz <= off ? 0 : (uint32_t)(((fsz - off) + 0xfff) & ~0xfffull); if (fpart > sz) fpart = sz;
-        if (fpart) {
+        if (fpart && (off & hp)) {   /* a Windows page that does not start a host page cannot be mapped: its bytes are read instead */
+            if ((prot & PROT_WRITE) && m->prot != 8) fprintf(stderr, "pe2: a writable view at offset %#llx is a copy: what is written there does not reach the file\n", (unsigned long long)off);
+            pread(m->fd, P(addr), fpart, (off_t)off); if (!(prot & PROT_WRITE)) mprotect(P(addr), (fpart + hp) & ~hp, prot);
+        } else if (fpart) {
             void *r = mmap(P(addr), fpart, prot, MAP_FIXED | (m->prot == 8 ? MAP_PRIVATE : MAP_SHARED), m->fd, (off_t)off);
-            if (r == MAP_FAILED) { host_errno_to_win(); pages_free(addr, sz); return 0; }
+            if (r == MAP_FAILED) { host_errno_to_win(); pages_free(raw, rawsz); return 0; }
         }
-        if (fpart < sz && !(prot & PROT_WRITE)) mprotect(P(addr + fpart), sz - fpart, prot);
+        { uint32_t done = (fpart + hp) & ~hp; if (done < sz && !(prot & PROT_WRITE)) mprotect(P(addr + done), sz - done, prot); }
     }
-    pthread_mutex_lock(&g_vm); for (int i = 0; i < 256; i++) if (!g_views[i].addr) { g_views[i].addr = addr; g_views[i].size = sz; break; } pthread_mutex_unlock(&g_vm);
+    pthread_mutex_lock(&g_vm); for (int i = 0; i < 256; i++) if (!g_views[i].addr) { g_views[i].addr = addr; g_views[i].size = sz; g_views[i].raw = raw; g_views[i].rawsz = rawsz; break; } pthread_mutex_unlock(&g_vm);
     return addr;
 }
 /* a mapped view holding addr: its base and size, for VirtualQuery (a view used to read as a single page, and
@@ -788,9 +791,9 @@ int pe2_view_find(uint32_t addr, uint32_t *base, uint32_t *size) {
     pthread_mutex_unlock(&g_vm); return ok;
 }
 NATIVE(kernel32, UnmapViewOfFile, 1) {
-    pthread_mutex_lock(&g_vm); uint32_t sz = 0; for (int i = 0; i < 256; i++) if (g_views[i].addr == a[0]) { sz = g_views[i].size; g_views[i].addr = 0; break; } pthread_mutex_unlock(&g_vm);
+    pthread_mutex_lock(&g_vm); uint32_t sz = 0, raw = 0; for (int i = 0; i < 256; i++) if (g_views[i].addr == a[0] && a[0]) { sz = g_views[i].rawsz; raw = g_views[i].raw; g_views[i].addr = 0; break; } pthread_mutex_unlock(&g_vm);
     if (!sz) { set_last_error(487); return 0; }
-    mmap(P(a[0]), sz, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_ANON | MAP_PRIVATE, -1, 0); pages_free(a[0], sz); return 1;
+    pages_free(raw, sz); return 1;   /* which maps fresh zero pages over it */
 }
 NATIVE(kernel32, FlushViewOfFile, 2) { return msync(P(a[0] & ~0xfffu), (a[1] ? a[1] : 4096) + (a[0] & 0xfff), MS_SYNC) == 0; }
 /* thread-pool work runs at once on the submitting thread */
