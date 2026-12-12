@@ -55,8 +55,10 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     `g_modex, g_modey`. Pointer positions go through `mode_px`. Full screen is the same window without a frame over the
     whole screen, not a macOS Space, so the client's mode changes do not animate. The app is now marked as Retina-aware;
     ordinary windows keep one pixel to a point (`viewDidChangeBackingProperties`).
-19. Processor use, from profiles of a character standing in East Commonlands: 157% of a core before, 56 to 68% after the
-    first three changes below; 44% at character select with the fourth.
+19. Processor use, as a share of one core at 1280x800 or below, standing still in the world: 157% at first (East
+    Commonlands), 56 to 68% after the first three changes below (same place), 37% after the fourth (Great Divide; another
+    zone, so not an exact comparison: Thurgadina needed 84 to 88% before the fourth). `scripts/measure.py` takes the
+    figure and says what each thread does.
     - One full core was the client's sound listener thread (004ee325), which only looks at a flag and calls Sleep(0). A
       thread that comes straight back 50 times now sleeps a millisecond (k32_core.c `give_way`).
     - 12% was Miles' music timer, whose SuspendThread searched every function's name each time.
@@ -68,7 +70,7 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
       GDI must leave the fourth byte of such a pixel 0, as on Windows: written as 255 it made the client's see-through
       fuchsia (0x00ff00ff) a different colour, and every name at character select stood on a fuchsia block. The
       comparison now also looks at the colour bits only, and `tests/modes/pixels.sh` writes a name the way the client does.
-    The converted game code itself needs about a quarter of a core at 640x480.
+    What is left is mostly the game's own code: 30% of its main thread's time, over 119 functions, none above 4%.
 
 ## Known gaps and tracing
 To trace a problem, add these to LSEnvironment in mkapp.sh and take them out afterwards: `PE2_TRACE=1` (files, modules),

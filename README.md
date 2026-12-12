@@ -73,10 +73,11 @@ back the sizes of 2001 and `MacResolutions=1280x800,1440x900,1680x1050,1920x1200
 
 | Works | Not tried yet | Missing |
 |---|---|---|
-| Login, server and character select | Zoning, combat, long sessions | EAX, DirectMusic, gamma |
+| Login, server and character select, zoning | Combat, long sessions | EAX, DirectMusic, gamma |
 | The world in 3D, chat, name plates | Other versions of the client | |
 | Sound effects and music | Other Macs and macOS versions | |
 | The Mac's resolutions, window and full screen | Screens other than a MacBook's own | |
+| Processor use: about 40% of one core in the world | | |
 
 ## Folders
 
@@ -84,7 +85,7 @@ back the sizes of 2001 and `MacResolutions=1280x800,1440x900,1680x1050,1920x1200
 - `daisy/`: the source that is worked on: the translator (`pe2mac/`), Windows for 32-bit programs (`runtime/`) and the window
   layer (`w64/`). The commit "DAISY as published" is the author's version `ad7f83d`; every commit after it is ours, and
   `git log -p -- daisy` reads as the list of changes. After an edit: `scripts/build.sh && scripts/mkapp.sh`
-- `scripts/`: `build.sh`, `mkapp.sh`, `launch.sh` (both, then open), and tools for studying the client
+- `scripts/`: `build.sh`, `mkapp.sh`, `launch.sh` (both, then open), `measure.py` (processor use in the world), and tools for studying the client
 - `tests/av/run.sh`: text, colours, sound, music and file handles, with no login. `tests/fonts/run.sh <screenshot.bmp>`:
   chat text against a Windows screenshot, pixel by pixel
 - `tests/modes/run.sh`: every resolution in a window; `full`: in full screen; `press`: the green button and the shortcut
