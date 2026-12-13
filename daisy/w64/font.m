@@ -131,7 +131,18 @@ static int adv(gobj *f, CGGlyph g) { if (g == 0xffff) return 0; int w = ft_adv(f
 G(GetGlyphIndicesW, uint32_t, gdc *d, const uint16_t *s, int n, uint16_t *o, uint32_t fl) { glyphs(cur(d), s, n, o); if (fl & 1) for (int i = 0; i < n; i++) if (!o[i]) o[i] = 0xffff; return n; }
 static int ext(gdc *d, const uint16_t *s, int n, int32_t *o) { gobj *f = cur(d); if (n < 0) { n = 0; while (s[n]) n++; } CGGlyph *g = malloc(n * 2 + 2); glyphs(f, s, n, g); int w = 0; for (int i = 0; i < n; i++) w += adv(f, g[i]); free(g); o[0] = w; o[1] = f->asc + f->desc; return 1; }
 G(GetTextExtentPoint32W, int, gdc *d, const uint16_t *s, int n, int32_t *o) { return ext(d, s, n, o); }
-G(GetTextExtentPoint32A, int, gdc *d, const char *s, int n, int32_t *o) { uint16_t *w = malloc(n * 2 + 2); for (int i = 0; i < n; i++) w[i] = (uint8_t)s[i]; int r = ext(d, w, n, o); free(w); return r; }
+/* Text in bytes is code page 1252: Latin-1, but with a character of Windows' own for most of 0x80-0x9f (a dash, curly
+   quotes, the euro sign). `utf`: bytes that make up a whole UTF-8 character are that character. A 2001 program never
+   wrote them, but a server of today sends them: EQEmu's trainers say "Step forward - we have much to discuss" with a
+   long dash, e2 80 94, which Windows itself shows as three odd letters. Not where the caller counts in bytes. */
+static uint16_t cp1252(uint8_t c) { static const uint16_t t[32] = {0x20ac, 0x81, 0x201a, 0x192, 0x201e, 0x2026, 0x2020, 0x2021, 0x2c6, 0x2030, 0x160, 0x2039, 0x152, 0x8d, 0x17d, 0x8f, 0x90, 0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014, 0x2dc, 0x2122, 0x161, 0x203a, 0x153, 0x9d, 0x17e, 0x178}; return c >= 0x80 && c < 0xa0 ? t[c - 0x80] : c; }
+static uint16_t *wide8(const char *str, int n, int *k, int utf) {
+    const uint8_t *s = (const uint8_t *)str; if (n < 0) n = (int)strlen(str); uint16_t *w = malloc(n * 2 + 2); int m = 0;
+    for (int i = 0; i < n; i++) { uint32_t c = s[i];
+        if (utf && c >= 0xc2 && c < 0xf0) { int more = c >= 0xe0 ? 2 : 1, j = 1; uint32_t u = c & (0x3f >> more); while (j <= more && i + j < n && (s[i + j] & 0xc0) == 0x80) u = u << 6 | (s[i + j++] & 63); if (j > more && u >= (more == 2 ? 0x800u : 0x80u) && (u & 0xf800) != 0xd800) { w[m++] = (uint16_t)u; i += more; continue; } }
+        w[m++] = cp1252((uint8_t)c); }
+    w[m] = 0; *k = m; return w; }
+G(GetTextExtentPoint32A, int, gdc *d, const char *s, int n, int32_t *o) { int k; uint16_t *w = wide8(s, n, &k, 1); int r = ext(d, w, k, o); free(w); return r; }
 G(GetTextExtentExPointW, int, gdc *d, const uint16_t *s, int n, int mx, int32_t *fit, int32_t *dx, int32_t *o) { gobj *f = cur(d); int w = 0, k = 0, done = 0; for (int i = 0; i < n; i++) { CGGlyph g; CTFontGetGlyphsForCharacters(f->ct, &s[i], &g, 1); w += adv(f, g); if (dx) dx[i] = w; if (w <= mx && !done) k = i + 1; else done = 1; } if (fit) *fit = k; o[0] = w; o[1] = f->asc + f->desc; return 1; }
 static void abc(gobj *f, CGGlyph g, int32_t *o) {
 #ifdef DAISY_FREETYPE
@@ -143,8 +154,8 @@ G(GetCharABCWidthsW, int, gdc *d, uint32_t a, uint32_t z, int32_t *o) { for (uin
 G(GetCharABCWidthsFloatW, int, gdc *d, uint32_t a, uint32_t z, float *o) { for (uint32_t c = a; c <= z; c++) { UniChar u = c; CGGlyph g; CTFontGetGlyphsForCharacters(cur(d)->ct, &u, &g, 1); int32_t v[3]; abc(cur(d), g, v); for (int k = 0; k < 3; k++) o[3 * (c - a) + k] = v[k]; } return 1; }
 G(GetCharWidth32W, int, gdc *d, uint32_t a, uint32_t z, int32_t *o) { for (uint32_t c = a; c <= z; c++) { UniChar u = c; CGGlyph g; CTFontGetGlyphsForCharacters(cur(d)->ct, &u, &g, 1); o[c - a] = adv(cur(d), g); } return 1; }
 /* the A and older forms PuTTY calls: one code per character here, so the same widths */
-G(GetCharWidth32A, int, gdc *d, uint32_t a, uint32_t z, int32_t *o) { return w_gdi32_GetCharWidth32W(d, a, z, o); }
-G(GetCharWidthA, int, gdc *d, uint32_t a, uint32_t z, int32_t *o) { return w_gdi32_GetCharWidth32W(d, a, z, o); }
+G(GetCharWidth32A, int, gdc *d, uint32_t a, uint32_t z, int32_t *o) { for (uint32_t c = a; c <= z && c < 256; c++) w_gdi32_GetCharWidth32W(d, cp1252((uint8_t)c), cp1252((uint8_t)c), o + (c - a)); return 1; }
+G(GetCharWidthA, int, gdc *d, uint32_t a, uint32_t z, int32_t *o) { return w_gdi32_GetCharWidth32A(d, a, z, o); }
 G(GetCharWidthW, int, gdc *d, uint32_t a, uint32_t z, int32_t *o) { return w_gdi32_GetCharWidth32W(d, a, z, o); }
 G(GetCharABCWidthsFloatA, int, gdc *d, uint32_t a, uint32_t z, float *o) { return w_gdi32_GetCharABCWidthsFloatW(d, a, z, o); }
 G(GetTextExtentPointA, int, gdc *d, const char *s, int n, int32_t *o) { return w_gdi32_GetTextExtentPoint32A(d, s, n, o); }
