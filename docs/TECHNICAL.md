@@ -71,12 +71,34 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
       comparison now also looks at the colour bits only, and `tests/modes/pixels.sh` writes a name the way the client does.
     What is left is mostly the game's own code: 30% of its main thread's time, over 119 functions, none above 4%.
 
+20. Trainer music missing after a long stay at character select: a fault in the client's own code, so on Windows too (not tried there). 9.5
+    seconds into its tune (a marker, controller 108, in `opener4.xmi`), character select filters the notes: only channels
+    0, 9 and 10 play, or those of the class being made (filter `0x6ece18` = 3, channels `0x6ece1c`, applied in 004e42d3).
+    Enter World asks for it to end (event 15), but there the music manager (004e50c1) runs on every other frame
+    (0040d5c2) and the screen closes on the frame of the click. Read from the code, half of the requests are never seen,
+    and loading the zone clears them. In the world the filter then stays until the player enters a region with music of
+    its own. The trainer's tune (`gl.xmi` piece 23, channels 0, 1, 2, 4, 5) was left with one part and 10 dB quieter,
+    the merchant's (piece 21) hardly changes. `pe2_eq_music` (eqclient.c) ends it once the world runs, and says so on stderr.
+    Found with the game's own music code called from the runtime, without logging in: with the request lost the tune
+    measured -30 dB before and -20 dB now, the same as when the request is seen. It is started by event 20 (00493581),
+    the merchant's by event 18, and event 21 ends either.
+21. Text in bytes was taken as Latin-1. Windows has characters of its own for 0x80-0x9f (dashes, curly quotes, the euro
+    sign), which came out as blanks. And a server of today sends UTF-8: the long dash in EQEmu's "Step forward - we have
+    much to discuss" is three bytes, which Windows shows as three odd letters and the Mac build as "a" with a hat and two
+    blanks. Whole UTF-8 characters are now drawn as what they are, which Windows does not do (font.m `wide8`;
+    `tests/modes/pixels.sh`). The client measures words with a table of 128 widths, so a line with such a character can
+    wrap a little early or late.
+
 ## Known gaps and tracing
 To trace a problem, add these to LSEnvironment in mkapp.sh and take them out afterwards: `PE2_TRACE=1` (files, modules),
-`PE2_TRACE_SND=1` (each sound with its time and distance), `PE2_SND_DUMP=<file>` (the mixer's output, 20 MB a minute),
+`PE2_TRACE_SND=1` (each sound with its time and distance), `PE2_SND_DUMP=<file>` (the mixer's output, 20 MB a minute), `PE2_SND_QUIET=1` (recorded but not heard, for tests),
 `DAISY_DD_TRACE=1` (surfaces and 3D), `W64_TRACE=1` (windows), `W64_MODE_TRACE=1` (where the game's picture is in its window). All are off.
 
 Other gaps: DirectMusic and EAX (the game goes on without them), gamma.
+
+SuspendThread only counts, unless a Mono runtime is loaded (k32_core.c `real_suspend`). Miles stops the main thread while
+its music timer runs, so here the two can be in the library at once: 30 times in 2,170 quick visits to a trainer, with no
+audible fault. If music ever fails for good in a session, look there first.
 
 # How the client is made
 

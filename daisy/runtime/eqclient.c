@@ -8,7 +8,14 @@
    2. The Mac's resolutions. The client knows five sizes by number: 640x480 (0, also every page outside the world), then
       800x600, 1024x768, 1280x1024 and 1600x1200, as constants in its code. Those constants are read from pe2_imm[]
       instead (runtime/imm, pe2mac/lift_a64.py), and modes 1-4 become sizes macOS has for this screen. Everything else
-      in the client asks for the width and height of the moment. */
+      in the client asks for the width and height of the moment.
+
+   3. Music in the world after a long stay at character select (a fault in the client's own code, so on Windows too). 9.5 seconds
+      into its tune, character select filters the notes: only channels 0, 9 and 10 play, or those of the class being
+      made (0x6ece18 = 3, channels in 0x6ece1c; 004e42d3 drops the rest). Enter World asks the music manager to end that
+      (event 15), but the manager runs on every other frame there and the screen closes on the frame of the click: half
+      the time the request is never seen, and loading the zone clears it. The music of trainers, merchants and fights
+      then lost most of its parts until a zone's own music began, which sets the filter again (004e5649). */
 #include "pe2.h"
 #include <CoreGraphics/CoreGraphics.h>
 
@@ -18,8 +25,17 @@ static int client(void) {
     uint32_t pe = rd(0x400000 + 0x3c); ok = pe < 0x1000 && rd(0x400000 + pe + 8) == 0x3b82e996u; return ok;
 }
 
+/* ---------------- the music filter ---------------- */
+/* Each frame. 5 is the world (the game's state, 004d5d0f). Filters 2 and 3 are character select's alone: the zones' files
+   only ask for 0 (none) and 1 (by distance). */
+void pe2_eq_music(void) {
+    uint32_t game = rd(0x6efe2c); uint8_t *filter = P(0x6ece18); if (!game || rd(game + 4) != 5 || *filter < 2) return;
+    fprintf(stderr, "eq: character select's music filter was still on (%u, channels %#x): off\n", *filter, rd(0x6ece1c)); *filter = 0;
+}
+
 /* ---------------- the pointer ---------------- */
-int pe2_eq_mouse(int32_t *dx, int32_t *dy) {
+int pe2_eq_mouse(int32_t *dx, int32_t *dy) {      /* called each time the client reads the mouse: every frame */
+    if (client()) pe2_eq_music();
 #ifdef PE2_GUI32
     int w64_mode_pointer(int *x, int *y); int x, y; if (!client() || !w64_mode_pointer(&x, &y)) return 0;
     int w = (int)rd(0x6b63fc), h = (int)rd(0x6b6400), cx = (int)rd(0x6efc80), cy = (int)rd(0x6efc84), mul = (int)rd(0x6b6420), mx, my;

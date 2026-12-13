@@ -133,6 +133,7 @@ static void mix(float *out, uint32_t frames) {
     static int lv = -1; if (lv < 0) lv = getenv("PE2_TRACE_SND") != 0;   /* the loudest sample of each second, and what plays */
     if (lv) { static float pk; static uint32_t n; for (uint32_t i = 0; i < frames * 2; i++) if (fabsf(out[i]) > pk) pk = fabsf(out[i]);
         if ((n += frames) >= OUT_RATE) { int c = 0, a = 0; pthread_mutex_lock(&g_mix); for (dsbuf *b = g_bufs; b; b = b->next) { a++; c += b->playing && !b->primary; } pthread_mutex_unlock(&g_mix); fprintf(stderr, "dsound: peak %.3f, %d of %d buffers playing\n", pk, c, a); pk = 0; n = 0; } }
+    { static int q = -1; if (q < 0) q = getenv("PE2_SND_QUIET") != 0; if (q) memset(out, 0, frames * 8); }   /* for tests: recorded, not heard */
 }
 static void aq_cb(void *ud, AudioQueueRef q, AudioQueueBufferRef buf) {
     (void)ud;
