@@ -88,8 +88,22 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     blanks. Whole UTF-8 characters are now drawn as what they are, which Windows does not do (font.m `wide8`;
     `tests/modes/pixels.sh`). The client measures words with a table of 128 widths, so a line with such a character can
     wrap a little early or late.
+22. The client quit with exit code 73 now and then (12 December, a raid in Kael on 15 December, 20 December in Neriak
+    on targeting): "pe2: indirect branch to 0x5261b4 ..., which has no rewritten code". eqgame.exe's memmove (0x5260b2)
+    and memcpy (0x521cd2), from Visual C++'s library, copy the last 0 to 7 dwords of a backward copy with
+    `cmp ecx, 8; jb; neg ecx; jmp [ecx*4 + t]`: t is the table's last entry and the index runs from -7 to 0. DAISY read
+    the table upward from t, so only case 0 was decoded, and any overlapping copy of 1 to 7 dwords to a higher address
+    stopped the program. An index negated after its guard is now read downward (rewrite.py `switch_tables`), which adds
+    the 14 missing cases and changes nothing else. The DLLs have the same code but were never affected: their
+    relocations name every case. `tests/negtab/run.sh` builds a program with such a jump and no relocations: it stops
+    on one dword with the old rewrite.py and passes now.
 
 ## Known gaps and tracing
+What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the
+newest run is kept, so after a crash read it (or copy it) before starting the client again. A quit with exit code 73
+has its reason on the last line there; macOS keeps the code itself (`/usr/bin/log show`, runningboardd, "termination
+reported by launchd (0, 0, N)": the code is N / 256).
+
 To trace a problem, add these to LSEnvironment in mkapp.sh and take them out afterwards: `PE2_TRACE=1` (files, modules),
 `PE2_TRACE_SND=1` (each sound with its time and distance), `PE2_SND_DUMP=<file>` (the mixer's output, 20 MB a minute), `PE2_SND_QUIET=1` (recorded but not heard, for tests),
 `DAISY_DD_TRACE=1` (surfaces and 3D), `W64_TRACE=1` (windows), `W64_MODE_TRACE=1` (where the game's picture is in its window). All are off.

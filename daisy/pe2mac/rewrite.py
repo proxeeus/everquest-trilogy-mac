@@ -373,7 +373,11 @@ class Rewriter:
         cases were never decoded ("indirect branch to 0x482ebd, which has no rewritten code"). Each jmp [idx*4 + table]
         names its table; the cases' count comes from the compare that guards it (cmp idx, imm, or a register loaded
         with push imm; pop reg / mov reg, imm, as MSVC writes for small bounds), else the table is read while its
-        entries point into code. The entries keep their original values: the address map takes the jump to each case."""
+        entries point into code. The entries keep their original values: the address map takes the jump to each case.
+        An index negated after its guard counts down from the table address: MSVC's memcpy and memmove copy their last
+        0 to 7 dwords with cmp ecx, 8; jb; neg ecx; jmp [ecx*4 + t], where t is the table's last entry (EverQuest's
+        0x5260b2: read upward, only t's own case 0x5261c7 was decoded, and a backward copy of one dword stopped the
+        program on "indirect branch to 0x5261b4, which has no rewritten code")."""
         pe = self.pe; done = set()
         for _ in range(8):
             new = set(); order = sorted(self.insns); at = {r: k for k, r in enumerate(order)}
@@ -384,7 +388,7 @@ class Rewriter:
                 if m.base or not m.index or m.scale != 4: continue
                 tab = (m.disp & 0xffffffff) - pe.base
                 if pe.off(tab) is None: continue
-                done.add(r); bound = None; consts = {}
+                done.add(r); bound = None; consts = {}; neg = strict = False
                 back = [self.insns[order[j]] for j in range(max(0, at[r] - 10), at[r])]
                 for j, q in enumerate(back):   # forward through the window: the last constant a register was given
                     qo = q.operands
@@ -396,12 +400,20 @@ class Rewriter:
                     elif q.mnemonic == 'and' and len(qo) == 2 and qo[0].type == X.X86_OP_REG and qo[0].reg == m.index \
                             and qo[1].type == X.X86_OP_IMM and 0 <= qo[1].imm < 4096:
                         bound = qo[1].imm + 1   # memcpy's tail: jmp [eax*4 + t] after and eax, 3 (entry 0 overlaps code)
+                        neg = False
                     elif q.mnemonic == 'cmp' and len(qo) == 2 and qo[0].type == X.X86_OP_REG and qo[0].reg == m.index:
                         if qo[1].type == X.X86_OP_IMM: bound = qo[1].imm + 1
                         elif qo[1].type == X.X86_OP_REG and qo[1].reg in consts: bound = consts[qo[1].reg] + 1
+                        # jb / jae: idx < imm. Matters downward, where one more entry is the code before the table
+                        # (memmove's 0x526160 reads 0x498d00, an unrelated function)
+                        strict = j + 1 < len(back) and back[j + 1].mnemonic in ('jb', 'jae')
+                        neg = False
+                    elif q.mnemonic == 'neg' and qo and qo[0].type == X.X86_OP_REG and qo[0].reg == m.index:
+                        neg = not neg
+                if neg and bound and strict: bound -= 1
                 n = bound if bound and 0 < bound <= 4096 else 1024
                 for e in range(n):
-                    v = pe.u32(tab + 4 * e)
+                    v = pe.u32(tab - 4 * e if neg else tab + 4 * e)
                     if v is None or not pe.is_exec(v - pe.base):
                         if bound: continue   # an entry for a value the guard rules out can be anything
                         break

@@ -16,6 +16,9 @@
 /tests/modes/game*/
 /tests/modes/run*/
 /tests/modes/build*/
+/tests/negtab/game*/
+/tests/negtab/run*/
+/tests/negtab/build*/
 /tests/fonts/rend
 __pycache__/
 *.exe
@@ -25,5 +28,6 @@ __pycache__/
 !/tests/av/run.sh
 !/tests/modes/run.sh
 !/tests/modes/pixels.sh
+!/tests/negtab/run.sh
 # DAISY's own test programs
 !/daisy/tests/pe-packers/prebuilt/*.exe
