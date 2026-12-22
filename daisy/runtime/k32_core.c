@@ -251,9 +251,13 @@ NATIVE(kernel32, DeleteCriticalSection, 1) {
     }
     return 0;
 }
+extern int pe2_eq_on; void pe2_eq_lock(uint32_t cs, int held);   /* runtime/eqclient.c */
 NATIVE(kernel32, EnterCriticalSection, 1) {
+    if (pe2_eq_on) pe2_eq_lock(a[0], 0);
     uint32_t *cs = P(a[0]); pthread_mutex_lock(cs_mutex(cs));
-    cs[3] = *teb32(TEB_TID); cs[2]++; cs[1]++; return 0;
+    cs[3] = *teb32(TEB_TID); cs[2]++; cs[1]++;
+    if (pe2_eq_on) pe2_eq_lock(a[0], 1);
+    return 0;
 }
 NATIVE(kernel32, TryEnterCriticalSection, 1) {
     uint32_t *cs = P(a[0]); if (pthread_mutex_trylock(cs_mutex(cs))) return 0;

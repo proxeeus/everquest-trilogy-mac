@@ -761,6 +761,17 @@ uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n) {
     pe2_guest_leave(g);
     return r;
 }
+/* the same call for a method: self goes in ecx (runtime/eqclient.c) */
+uint64_t pe2_callback_this(uint32_t orig, uint32_t self, const uint32_t *args, uint32_t n) {
+    uint32_t neu = code_at(orig); if (!neu) { fprintf(stderr, "pe2: method call to %#x has no rewritten code\n", orig); _exit(73); }
+    volatile char here;
+    uint64_t sp = ((uint64_t)(uintptr_t)&here - 512) & ~15ull;
+    if (sp >= 0x100000000ull) sp = rd32(pe2_teb + TEB_STACKTOP) - 64;
+    int g = pe2_guest_enter();
+    uint64_t r = pe2_call_game(neu, args, n, sp, self, (uint64_t)(uintptr_t)pe2_teb);
+    pe2_guest_leave(g);
+    return r;
+}
 /* the same call for code that returns a float or double: x87 st0, which the x86-64 ABI reads as a long double */
 #ifdef __aarch64__
 long double a64_call_game_fp(uint64_t, const uint32_t *, uint32_t, uint64_t, uint64_t, uint64_t);   /* runtime/arm64/glue.c */

@@ -15,7 +15,21 @@
       made (0x6ece18 = 3, channels in 0x6ece1c; 004e42d3 drops the rest). Enter World asks the music manager to end that
       (event 15), but the manager runs on every other frame there and the screen closes on the frame of the click: half
       the time the request is never seen, and loading the zone clears it. The music of trainers, merchants and fights
-      then lost most of its parts until a zone's own music began, which sets the filter again (004e5649). */
+      then lost most of its parts until a zone's own music began, which sets the filter again (004e5649).
+
+   4. Camping with a bag open went to server select, not character select (a fault in the client's own code). When the
+      camp ends, the main loop (004d6c11) first looks for an open bag window. If there is one it closes it and returns
+      without saying where to go next, so the client asks for a new zone on the connection that has just ended, reports
+      itself disconnected and shows server select. The bags are now closed just before that check, the way the check
+      itself closes them. The client takes its network queue's lock right before it, on every pass (004c4ee7, 004f1600).
+
+   5. The client hung at 100% of a processor while entering the world, on a second login in one run (a fault in the
+      client's own code). The nine sound packs are a list linked both ways. Playing a sound moves its pack to the front
+      (004f9b8a) and leaves the links to the previous pack as they were. Leaving for server select takes the packs out
+      by those links (004f9320), and once a sound of snd1.pfs has played (a hit, a jump, a door) snd9.pfs can end up
+      followed by itself. The packs are mounted again on top of that, and the first sound that is in none of them is
+      looked for forever (004f9a4e). The links are now put right before each pack is taken out, under the packs' own
+      lock (006f0368), which both mounting and unmounting take first. */
 #include "pe2.h"
 #include <CoreGraphics/CoreGraphics.h>
 
@@ -33,9 +47,47 @@ void pe2_eq_music(void) {
     fprintf(stderr, "eq: character select's music filter was still on (%u, channels %#x): off\n", *filter, rd(0x6ece1c)); *filter = 0;
 }
 
+/* ---------------- a camp with a bag open, and the list of sound packs ---------------- */
+static void wr(uint32_t a, uint32_t v) { memcpy(P(a), &v, 4); }
+static _Thread_local int g_game;   /* this thread runs the game's main loop: it has read the mouse */
+/* the two bag windows: +0x10 open, +0x174 the bag, whose byte 0xd6 says it is open; the window's third method closes it.
+   Closing a container of the world (a forge) sends a packet; if that fails, 004f21d0 takes the queue's lock with the window
+   still open, which leads back here: busy stops that */
+static void close_bags(void) {
+    static const uint32_t win[2] = {0x6e4e5c, 0x6e4e58};
+    static _Thread_local int busy; if (busy) return; busy = 1;
+    for (int i = 0; i < 2; i++) {
+        uint32_t w = rd(win[i]); if (!w || !rd(w + 0x10)) continue;
+        uint32_t bag = rd(w + 0x174); if (bag) *(uint8_t *)P(bag + 0xd6) = 0;
+        pe2_callback_this(rd(rd(w) + 8), w, 0, 0); wr(w + 0x174, 0);
+        fprintf(stderr, "eq: a bag was open as the world closed: closed first\n");
+    }
+    busy = 0;
+}
+/* a pack: +4 how many point to it, +8 its data, where +0xc is the next pack and +0x10 the previous one */
+static void link_packs(void) {
+    uint32_t before = 0, p = rd(0x6f0394);
+    for (int i = 0; p && i < 64; i++) {
+        uint32_t d = rd(p + 8), was = rd(d + 0x10);
+        if (was != before) {
+            if (before) wr(before + 4, rd(before + 4) + 1);
+            if (was && rd(was + 4) > 1) wr(was + 4, rd(was + 4) - 1);
+            wr(d + 0x10, before);
+        }
+        before = p; p = rd(d + 0xc);
+    }
+}
+int pe2_eq_on;   /* 1: this is the client, and it runs */
+/* each time a lock is taken: once before (held 0) and once after (held 1) */
+void pe2_eq_lock(uint32_t cs, int held) {
+    if (held) { if (cs == 0x6f0368) link_packs(); return; }
+    if (!g_game || !*(uint8_t *)P(0x6b7111)) return;          /* 6b7111: the world is to close */
+    uint32_t net = rd(0x6ecca8), game = rd(0x6efe2c); if (net && cs == net + 0xe4 && game && rd(game + 4) == 5) close_bags();
+}
+
 /* ---------------- the pointer ---------------- */
 int pe2_eq_mouse(int32_t *dx, int32_t *dy) {      /* called each time the client reads the mouse: every frame */
-    if (client()) pe2_eq_music();
+    if (client()) { g_game = 1; pe2_eq_music(); }
 #ifdef PE2_GUI32
     int w64_mode_pointer(int *x, int *y); int x, y; if (!client() || !w64_mode_pointer(&x, &y)) return 0;
     int w = (int)rd(0x6b63fc), h = (int)rd(0x6b6400), cx = (int)rd(0x6efc80), cy = (int)rd(0x6efc84), mul = (int)rd(0x6b6420), mx, my;
@@ -117,7 +169,7 @@ static void layout(const char *sec, size2 s) {
 }
 /* before the client's first instruction */
 void pe2_eq_start(void) {
-    if (!client()) return; char b[200]; size2 s[4];
+    if (!client()) return; pe2_eq_on = 1; char b[200]; size2 s[4];
     /* eqclient.ini, [Defaults]: MacResolutions=FALSE keeps the 2001 sizes; MacResolutions=1280x800,1512x945,... names them */
     if (ini_get("Defaults", "MacResolutions", "", b, sizeof b) && (b[0] == 'F' || b[0] == 'f' || !strcmp(b, "0"))) return;
     if (sscanf(b, "%dx%d,%dx%d,%dx%d,%dx%d", &s[0].w, &s[0].h, &s[1].w, &s[1].h, &s[2].w, &s[2].h, &s[3].w, &s[3].h) != 8 && !mac_sizes(s)) return;

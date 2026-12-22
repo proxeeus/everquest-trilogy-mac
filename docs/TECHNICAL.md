@@ -97,6 +97,24 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     the 14 missing cases and changes nothing else. The DLLs have the same code but were never affected: their
     relocations name every case. `tests/negtab/run.sh` builds a program with such a jump and no relocations: it stops
     on one dword with the old rewrite.py and passes now.
+23. Camping with a bag open went to server select instead of character select: a fault in the client's own code, so on
+    Windows too (not tried there). When the camp ends (`0x6b7111` = 1, set in 00425d5a), the main loop looks for an open
+    bag window (`0x6e4e5c`, `0x6e4e58`) before anything else (004d6c11). If there is one it closes it and returns without
+    saying where to go next (`0x6b63f4`), so 004da043 waits for a zone (004d4c19) on the connection that has just ended,
+    writes "g_world is NULL" to `dbg.txt` and goes to server select. `close_bags` (eqclient.c) closes both windows just
+    before that check, the way the check itself does. It runs from the lock the client takes right before it on every
+    pass (004c4ee7, 004f1600), on the game's own thread only, and says so on stderr. It does not run inside itself: closing
+    a container of the world sends a packet, and if that fails 004f21d0 takes the same lock. Tested by calling 004c4ee7 from the
+    runtime with either window, both or none open, without logging in; a whole camp in the game is still to be tried.
+24. The client hung at 100% of a processor while entering the world, on a login after a return to server select (22
+    December, Skyshrine): a fault in the client's own code, so on Windows too (not tried there). `snd1.pfs` to
+    `snd9.pfs` are a list linked both ways (first pack `0x6f0394`, `snd9` first). Playing a sound moves its pack to the
+    front (004f9b8a) and does not correct the links to the previous pack. Leaving for server select takes the packs out
+    by those links (004f9320): with `snd1` in front of `snd9`, `snd9` ends up followed by itself. The next login mounts
+    the packs on top of that, and a sound that is in none of them is looked for forever (004f9a4e). `snd1` has the sounds
+    of hits, jumps, doors and deaths. `link_packs` (eqclient.c) puts the links right once the packs' lock (`0x6f0368`) is
+    taken, which 004f9320 does first. Found and tested with the client's own mount, open and unmount called from the
+    runtime without logging in: 120 of 200 random runs ended in the endless search before, none of the same 200 now.
 
 ## Known gaps and tracing
 What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the

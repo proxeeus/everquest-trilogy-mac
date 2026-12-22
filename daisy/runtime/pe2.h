@@ -115,6 +115,7 @@ uint32_t pe2_get_proc(uint32_t hmod, const char *name, uint32_t ordinal);
 uint32_t pe2_module_by_name(const char *name);
 const char *pe2_module_name(uint32_t hmod);
 uint64_t pe2_callback(uint32_t orig, const uint32_t *args, uint32_t n);
+uint64_t pe2_callback_this(uint32_t orig, uint32_t self, const uint32_t *args, uint32_t n);
 uint32_t pe2_native_addr(const char *dll, const char *name);
 pe2_fn   pe2_native_at(uint32_t addr);   /* the C entry behind a native stub address, or 0 */
 int      pe2_is_program_code(uint64_t addr);           /* inside a module's rewritten code */
