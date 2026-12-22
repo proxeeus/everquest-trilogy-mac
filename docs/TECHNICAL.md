@@ -103,7 +103,8 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     saying where to go next (`0x6b63f4`), so 004da043 waits for a zone (004d4c19) on the connection that has just ended,
     writes "g_world is NULL" to `dbg.txt` and goes to server select. `close_bags` (eqclient.c) closes both windows just
     before that check, the way the check itself does. It runs from the lock the client takes right before it on every
-    pass (004c4ee7, 004f1600), on the game's own thread only, and says so on stderr. Tested by calling 004c4ee7 from the
+    pass (004c4ee7, 004f1600), on the game's own thread only, and says so on stderr. It does not run inside itself: closing
+    a container of the world sends a packet, and if that fails 004f21d0 takes the same lock. Tested by calling 004c4ee7 from the
     runtime with either window, both or none open, without logging in; a whole camp in the game is still to be tried.
 24. The client hung at 100% of a processor while entering the world, on a login after a return to server select (22
     December, Skyshrine): a fault in the client's own code, so on Windows too (not tried there). `snd1.pfs` to

@@ -50,15 +50,19 @@ void pe2_eq_music(void) {
 /* ---------------- a camp with a bag open, and the list of sound packs ---------------- */
 static void wr(uint32_t a, uint32_t v) { memcpy(P(a), &v, 4); }
 static _Thread_local int g_game;   /* this thread runs the game's main loop: it has read the mouse */
-/* the two bag windows: +0x10 open, +0x174 the bag, whose byte 0xd6 says it is open; the window's third method closes it */
+/* the two bag windows: +0x10 open, +0x174 the bag, whose byte 0xd6 says it is open; the window's third method closes it.
+   Closing a container of the world (a forge) sends a packet; if that fails, 004f21d0 takes the queue's lock with the window
+   still open, which leads back here: busy stops that */
 static void close_bags(void) {
     static const uint32_t win[2] = {0x6e4e5c, 0x6e4e58};
+    static _Thread_local int busy; if (busy) return; busy = 1;
     for (int i = 0; i < 2; i++) {
         uint32_t w = rd(win[i]); if (!w || !rd(w + 0x10)) continue;
         uint32_t bag = rd(w + 0x174); if (bag) *(uint8_t *)P(bag + 0xd6) = 0;
         pe2_callback_this(rd(rd(w) + 8), w, 0, 0); wr(w + 0x174, 0);
         fprintf(stderr, "eq: a bag was open as the world closed: closed first\n");
     }
+    busy = 0;
 }
 /* a pack: +4 how many point to it, +8 its data, where +0xc is the next pack and +0x10 the previous one */
 static void link_packs(void) {
