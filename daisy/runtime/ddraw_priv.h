@@ -5,6 +5,7 @@
 #import <IOSurface/IOSurface.h>
 #include "pe2.h"
 #include <pthread.h>
+#include <math.h>
 
 typedef struct ddobj { int ref; uint32_t ifc[5]; } ddobj;   /* the wrapper handed out for each interface version */
 typedef struct ddpal { ddobj o; uint32_t bgra[256]; uint8_t raw[256 * 4]; uint32_t caps; } ddpal;
@@ -44,6 +45,15 @@ static inline uint32_t ifc(ddobj *o, uint32_t vt, int slot) {
     if (!o->ifc[slot]) { uint32_t *w = com_new(vt, 32); uint64_t p = (uint64_t)(uintptr_t)o; memcpy(w + CO_RES, &p, 8); w[CO_KIND] = (uint32_t)slot; o->ifc[slot] = A32(w); }
     return o->ifc[slot];
 }
+
+/* EverQuest's stone page (runtime/eqclient.c): 640x480 pixels in the middle of a larger screen, shown as large as fits. A place
+   p on the back buffer s is shown at p * k + x, p * k + y. 0: no page, everything is where the program puts it */
+typedef struct { double k, x, y; } ddpage;
+int pe2_eq_page(int w, int h, double *k, double *x, double *y);
+static inline int page_of(const ddsurf *s, ddpage *g) { return (s->caps & 0x4) && pe2_eq_page(s->w, s->h, &g->k, &g->x, &g->y); }
+/* the first pixel of the screen whose middle is at or after an edge, as the GPU fills triangles. Each edge by itself, so
+   neighbours still meet */
+static inline int page_edge(double k, double o, int v) { return (int)ceil(v * k + o - .5); }
 
 /* ddraw.m */
 uint32_t dd_surface7(ddsurf *s);                      /* its IDirectDrawSurface7, no reference added */

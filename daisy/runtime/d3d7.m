@@ -65,16 +65,17 @@ static id<MTLBuffer> g_rings[2][RINGS]; static int g_ring_n;   /* two sets: the 
 static int g_set; static id<MTLCommandBuffer> g_prev;          /* the set in use; the last frame, while the GPU may be at it */
 
 typedef struct { float x, y, z, rhw; uint32_t diffuse, specular; float u, v; } vtx;   /* the layout of FVF 0x1c4 */
-typedef struct { float size[2]; float afunc, aref; float fog[4]; float tfactor[4]; int32_t op[2][6]; int32_t coord[2], fogon, specon; float bias[2]; int32_t flat_, has[2], pad; } uni;
+typedef struct { float size[2]; float afunc, aref; float fog[4]; float tfactor[4]; int32_t op[2][6]; int32_t coord[2], fogon, specon; float bias[2]; int32_t flat_, has[2], pad; float page[4]; } uni;   /* page: scale, x, y (ddpage) */
 
 static NSString *const SRC = @"#include <metal_stdlib>\nusing namespace metal;\n"
-"struct U { float2 size; float afunc, aref; float4 fog; float4 tfactor; int op[2][6]; int coord[2]; int fogon, specon; float bias[2]; int flat_; int has[2]; int pad; };\n"
+"struct U { float2 size; float afunc, aref; float4 fog; float4 tfactor; int op[2][6]; int coord[2]; int fogon, specon; float bias[2]; int flat_; int has[2]; int pad; float page[4]; };\n"
 "struct V { packed_float4 p; uchar4 d, s; packed_float2 t; };\n"
 "struct O { float4 p [[position]]; float4 d; float4 s; float2 t; float ps [[point_size]]; };\n"
 "vertex O vs(uint i [[vertex_id]], const device V *v [[buffer(0)]], constant U &u [[buffer(1)]]) {\n"
 "  O o; float4 p = v[i].p; float w = (p.w > 1e-12 && isfinite(p.w)) ? 1.0 / p.w : 1.0;\n"
-"  float2 n = float2((p.x + 0.5) / u.size.x * 2.0 - 1.0, 1.0 - (p.y + 0.5) / u.size.y * 2.0);\n"   /* D3D7 puts pixel centres on whole numbers */
-"  o.p = float4(n * w, clamp(p.z, 0.0, 1.0) * w, w); o.d = float4(v[i].d).zyxw / 255.0; o.s = float4(v[i].s).zyxw / 255.0; o.t = v[i].t; o.ps = 1.0; return o; }\n"
+"  p.x = p.x * u.page[0] + u.page[1]; p.y = p.y * u.page[0] + u.page[2];\n"
+"  float2 n = float2(p.x / u.size.x * 2.0 - 1.0, 1.0 - p.y / u.size.y * 2.0);\n"
+"  o.p = float4(n * w, clamp(p.z, 0.0, 1.0) * w, w); o.d = float4(v[i].d).zyxw / 255.0; o.s = float4(v[i].s).zyxw / 255.0; o.t = v[i].t; o.ps = max(1.0, u.page[0]); return o; }\n"
 "static float4 arg(int a, float4 cur, float4 tex, float4 dif, float4 spc, float4 tf) {\n"
 "  float4 r; switch (a & 15) { case 0: r = dif; break; case 1: r = cur; break; case 2: r = tex; break; case 3: r = tf; break; default: r = spc; }\n"
 "  if (a & 16) r = 1.0 - r; if (a & 32) r = r.aaaa; return r; }\n"
@@ -97,12 +98,21 @@ static NSString *const SRC = @"#include <metal_stdlib>\nusing namespace metal;\n
 "fragment float4 fc(constant float4 &c [[buffer(1)]]) { return c; }\n"
 "struct C { float4 p [[position]]; };\n"
 "vertex C vc(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { C o; o.p = float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, z, 1.0); return o; }\n"
-"struct B { int2 at; uint row, bits, key, kb, klo, khi, fill, color; };\n"      /* a 2D copy: the source's own pixel values, nothing in between */
+"struct B { int2 at; uint row, bits, key, kb, klo, khi, fill, color; int w, h; float k, x, y; int pad; };\n"      /* a 2D copy: the source's own pixel values, nothing in between */
 "fragment float4 fb(C i [[stage_in]], const device uint *p [[buffer(0)]], constant B &b [[buffer(1)]]) {\n"
 "  int2 q = int2(i.p.xy) - b.at; uint n = uint(q.y) * b.row + uint(q.x), v = b.color; if (!b.fill) v = b.bits == 16 ? uint(((const device ushort *)p)[n]) : p[n];\n"
 "  if (b.key && (v & b.kb) >= b.klo && (v & b.kb) <= b.khi) discard_fragment();\n"
 "  if (b.bits == 16) return float4(float(v >> 11 & 31) / 31.0, float(v >> 5 & 63) / 63.0, float(v & 31) / 31.0, 1.0);\n"
 "  return float4(float(v >> 16 & 255), float(v >> 8 & 255), float(v & 255), float(v >> 24)) / 255.0; }\n"
+/* the same onto a page shown larger. The scale is seldom whole: a pixel of the source keeps its hard edges and is mixed with the
+   next one only in the screen's pixels that lie over both. Pixels of the key colour count as nothing, so they never show */
+"fragment float4 fg(C i [[stage_in]], const device uint *p [[buffer(0)]], constant B &b [[buffer(1)]]) {\n"
+"  float2 f = (i.p.xy - float2(b.x, b.y)) / b.k - float2(b.at) - 0.5, lo = floor(f), t = saturate((f - lo - 0.5) * b.k + 0.5); float4 sum = float4(0.0);\n"
+"  for (int j = 0; j < 4; j++) { int2 o = int2(j & 1, j >> 1), q = clamp(int2(lo) + o, int2(0), int2(b.w - 1, b.h - 1)); float w = (o.x ? t.x : 1.0 - t.x) * (o.y ? t.y : 1.0 - t.y);\n"
+"    uint n = uint(q.y) * b.row + uint(q.x), v = b.color; if (!b.fill) v = b.bits == 16 ? uint(((const device ushort *)p)[n]) : p[n];\n"
+"    if (w <= 0.0 || (b.key && (v & b.kb) >= b.klo && (v & b.kb) <= b.khi)) continue;\n"
+"    sum += w * float4(b.bits == 16 ? float3(float(v >> 11 & 31) / 31.0, float(v >> 5 & 63) / 63.0, float(v & 31) / 31.0) : float3(float(v >> 16 & 255), float(v >> 8 & 255), float(v & 255)) / 255.0, 1.0); }\n"
+"  if (sum.a <= 0.0) discard_fragment(); return sum.a > 0.999 ? float4(sum.rgb, 1.0) : sum; }\n"
 "fragment float4 fp(C i [[stage_in]], texture2d<float> t [[texture(0)]]) { return float4(t.read(uint2(i.p.xy)).rgb, 1.0); }\n";
 
 static int gpu(void) {
@@ -201,13 +211,13 @@ static MTLBlendFactor blend(uint32_t b) {
         MTLBlendFactorOneMinusSourceAlpha, MTLBlendFactorDestinationAlpha, MTLBlendFactorOneMinusDestinationAlpha, MTLBlendFactorDestinationColor, MTLBlendFactorOneMinusDestinationColor, MTLBlendFactorSourceAlphaSaturated};
     return b < 12 ? f[b] : MTLBlendFactorOne;
 }
-/* kind 0: the program's drawing; 1: a clear; 2: a 2D copy */
+/* kind 0: the program's drawing; 1: a clear; 2: a 2D copy; 3: a 2D copy onto a page shown larger */
 static id<MTLRenderPipelineState> pipeline(int kind, MTLPixelFormat pf, int z, int on, uint32_t sb, uint32_t db, int color) {
     if (sb == 12) { sb = 5; db = 6; } else if (sb == 13) { sb = 6; db = 5; }   /* BOTHSRCALPHA, BOTHINVSRCALPHA */
-    uint64_t k = (uint64_t)pf << 32 | (uint64_t)((kind == 1) | z << 1 | on << 2 | color << 3 | (kind == 2) << 4) << 16 | (on ? sb << 8 | db : 0);
+    uint64_t k = (uint64_t)pf << 32 | (uint64_t)((kind == 1) | z << 1 | on << 2 | color << 3 | (kind == 2) << 4 | (kind == 3) << 5) << 16 | (on ? sb << 8 | db : 0);
     id<MTLRenderPipelineState> p = kept_get(&g_pipes, k); if (p) return p;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
-    pd.vertexFunction = [[g_lib newFunctionWithName:kind ? @"vc" : @"vs"] autorelease]; pd.fragmentFunction = [[g_lib newFunctionWithName:kind == 2 ? @"fb" : kind ? @"fc" : @"fs"] autorelease];
+    pd.vertexFunction = [[g_lib newFunctionWithName:kind ? @"vc" : @"vs"] autorelease]; pd.fragmentFunction = [[g_lib newFunctionWithName:kind == 3 ? @"fg" : kind == 2 ? @"fb" : kind ? @"fc" : @"fs"] autorelease];
     MTLRenderPipelineColorAttachmentDescriptor *c = pd.colorAttachments[0]; c.pixelFormat = pf; c.writeMask = color ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
     if (on) { c.blendingEnabled = YES; c.sourceRGBBlendFactor = c.sourceAlphaBlendFactor = blend(sb); c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor = blend(db); }
     if (z) pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
@@ -257,6 +267,7 @@ static float asf(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static int scissor_of(d3dev *d, int x0, int y0, int x1, int y1, MTLScissorRect *r) {
     int vx = (int)d->vp[0], vy = (int)d->vp[1], vw = (int)d->vp[2], vh = (int)d->vp[3];
     if (vw > 0 && vh > 0) { if (x0 < vx) x0 = vx; if (y0 < vy) y0 = vy; if (x1 > vx + vw) x1 = vx + vw; if (y1 > vy + vh) y1 = vy + vh; }
+    ddpage g; if (page_of(d->rt, &g)) { x0 = page_edge(g.k, g.x, x0); y0 = page_edge(g.k, g.y, y0); x1 = page_edge(g.k, g.x, x1); y1 = page_edge(g.k, g.y, y1); }
     if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > d->rt->w) x1 = d->rt->w; if (y1 > d->rt->h) y1 = d->rt->h;
     if (x1 <= x0 || y1 <= y0) return 0;
     *r = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}; return 1;
@@ -351,6 +362,9 @@ static uint32_t draw(d3dev *d, uint32_t prim, uint32_t fvf, const uint8_t *v, ui
             else for (uint32_t i = 0; i < ni; i++) q[i] = IX(i);
         }
         const uint32_t *rs = d->s.rs; uni u; memset(&u, 0, sizeof u);
+        /* Direct3D 7 puts the middle of a pixel on a whole number, so half a pixel is added. Not on a page shown larger: there the
+           engine's edges, which are whole numbers, have to meet the edges of the pictures around them */
+        ddpage g; int page = page_of(d->rt, &g); u.page[0] = page ? (float)g.k : 1.f; u.page[1] = page ? (float)g.x : .5f; u.page[2] = page ? (float)g.y : .5f;
         u.size[0] = (float)d->rt->w; u.size[1] = (float)d->rt->h; u.afunc = rs[15] ? (float)rs[25] : 8.f; u.aref = (float)(rs[24] & 255);
         bgra(rs[34], u.fog); bgra(rs[60], u.tfactor); u.fogon = rs[28] != 0 && (fvf & 0x80); u.specon = rs[29] != 0;
         for (int k = 0; k < 2; k++) { const uint32_t *t = d->s.ts[k]; for (int j = 0; j < 6; j++) u.op[k][j] = (int32_t)t[1 + j]; u.bias[k] = asf(t[19]); }
@@ -368,10 +382,11 @@ static uint32_t draw(d3dev *d, uint32_t prim, uint32_t fvf, const uint8_t *v, ui
 }
 
 /* DirectDraw's copy or fill onto a surface the GPU is drawing on, done by the GPU in its turn: the client copies the parts of its
-   interface over each finished 3D picture, and waiting for that picture first cost up to 15% of a frame. Same size only, both
-   with the same pixels; x, y: where on d, sx, sy: where on s (0 for a fill with color). 0: the processor has to do it. */
+   interface over each finished 3D picture, and waiting for that picture first cost up to 15% of a frame. Same size only (a page
+   shown larger is enlarged here), both with the same pixels; x, y: where on d, sx, sy: where on s (0 for a fill with color). 0: the processor has to do it. */
 int d3d7_blt(ddsurf *d, int x, int y, int w, int h, ddsurf *s, int sx, int sy, int key, uint32_t klo, uint32_t khi, uint32_t color) {
-    if (!(g_cb || g_prev) || !d->gpu_mem || !d->px || (d->bpp != 16 && d->bpp != 32)) return 0;
+    ddpage g; int page = page_of(d, &g);   /* on a page always here, so that all of it is enlarged the same way */
+    if ((!page && !(g_cb || g_prev)) || !d->gpu_mem || !d->px || (d->bpp != 16 && d->bpp != 32)) return 0;
     if (d->bpp == 16 ? d->rmask != 0xF800 || d->gmask != 0x7E0 || d->bmask != 0x1F : d->rmask != 0xFF0000 || d->gmask != 0xFF00 || d->bmask != 0xFF) return 0;
     if (s && (s->gpu_mem || !s->px || s->bpp != d->bpp || s->rmask != d->rmask || s->gmask != d->gmask || s->bmask != d->bmask)) return 0;
     int l = 0, t = 0, r = w, b = h;            /* what lies outside either surface is left out */
@@ -381,10 +396,11 @@ int d3d7_blt(ddsurf *d, int x, int y, int w, int h, ddsurf *s, int sx, int sy, i
     x += l; y += t; sx += l; sy += t; w = r - l; h = b - t; uint32_t bp = (uint32_t)d->bpp / 8, row = (uint32_t)w * bp + 3 & ~3u, len = s ? row * (uint32_t)h : 4; if (len > RING) return 0;
     @autoreleasepool {
         ring_room(len + 256); if (!begin_on(d)) return 0; draw_held(); uint32_t at = ring_take(len); if (at == ~0u) return 0;
-        id<MTLRenderPipelineState> ps = pipeline(2, ((id<MTLTexture>)d->rt).pixelFormat, d->zbuf != 0, 0, 0, 0, 1); if (!ps) return 0;
+        id<MTLRenderPipelineState> ps = pipeline(page ? 3 : 2, ((id<MTLTexture>)d->rt).pixelFormat, d->zbuf != 0, page && key, 2, 6, 1); if (!ps) return 0;
         if (s) for (int i = 0; i < h; i++) memcpy((uint8_t *)g_ring.contents + at + (size_t)i * row, s->px + (sy + i) * s->pitch + sx * (int)bp, (size_t)w * bp);
         uint32_t kb = s && s->bpp == 32 ? s->rmask | s->gmask | s->bmask | s->amask : ~0u;
-        struct { int32_t at[2]; uint32_t row, bits, key, kb, klo, khi, fill, color; } u = {{x, y}, row / bp, (uint32_t)d->bpp, key != 0, kb, klo & kb, khi & kb, !s, color}; float z = 0;
+        struct { int32_t at[2]; uint32_t row, bits, key, kb, klo, khi, fill, color; int32_t w, h; float k, x, y; int32_t pad; } u = {{x, y}, row / bp, (uint32_t)d->bpp, key != 0, kb, klo & kb, khi & kb, !s, color, w, h, page ? (float)g.k : 1, page ? (float)g.x : 0, page ? (float)g.y : 0, 0}; float z = 0;
+        if (page) { w += x; h += y; x = page_edge(g.k, g.x, x); y = page_edge(g.k, g.y, y); w = page_edge(g.k, g.x, w); h = page_edge(g.k, g.y, h); if (x < 0) x = 0; if (y < 0) y = 0; if (w > d->w) w = d->w; if (h > d->h) h = d->h; w -= x; h -= y; if (w <= 0 || h <= 0) return 1; }
         [g_enc setRenderPipelineState:ps]; if (d->zbuf) [g_enc setDepthStencilState:depth_state(8, 0)]; [g_enc setCullMode:MTLCullModeNone]; [g_enc setTriangleFillMode:MTLTriangleFillModeFill];
         [g_enc setScissorRect:(MTLScissorRect){(NSUInteger)x, (NSUInteger)y, (NSUInteger)w, (NSUInteger)h}]; [g_enc setVertexBytes:&z length:4 atIndex:0];
         [g_enc setFragmentBuffer:g_ring offset:at atIndex:0]; [g_enc setFragmentBytes:&u length:sizeof u atIndex:1]; [g_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];

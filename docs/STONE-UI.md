@@ -1,7 +1,8 @@
 # The stone interface at every resolution: analysis
 
-Nothing here is built yet. Addresses are those of the original modules, file names those in `daisy/runtime/`. The findings
-come from reading the client's code and from its old screenshots; none was tried in the running game.
+The recommended way below is built (23 December 2026; item 30 in [TECHNICAL.md](TECHNICAL.md)), and tested offscreen, not yet in the
+world. "Now" means before it. Addresses are those of the original modules, file names those in `daisy/runtime/`. The findings
+come from reading the client's code and from its old screenshots.
 
 ## Why it is small
 The stone interface is a 640x480 page, a set of pictures with fixed positions. At a larger size the client can only do two
@@ -45,13 +46,13 @@ Keep the client as it is with SCREENS SAME on. While `0x6b6504` is not 0, everyt
 | Where | Change |
 |---|---|
 | eqclient.c | One function that gives k and the two corners, or "no page". `pe2_eq_mouse` divides by k |
-| d3d7.m, shader `vs` | The formula on x and y, after the half pixel is added. The 3D view gets its real pixels: up to 15 times as many |
+| d3d7.m, shader `vs` | The formula on x and y, without the half pixel Direct3D 7 adds: the view's edges are whole numbers and have to meet the frame. The 3D view gets its real pixels: up to 15 times as many |
 | d3d7.m, `scissor_of` | The same for the clip rectangle and for Clear |
 | d3d7.m, `d3d7_blt` and shader `fb` | Copies may be enlarged. Each edge is rounded by itself, so neighbours meet without a gap |
 | ddraw.m, `Blt` | Same formula, and no way round the GPU while a page is up, or the two would filter differently |
 
 No constant of the client changes, no mode changes at F10, and the saved layouts of the full-screen view are not touched. With
-no page up, k is 1 and nothing differs from today.
+no page up nothing differs from before.
 
 **Filter.** None of the four scales is a whole number, so plain enlarging makes letters uneven: at 1280x800 a third of the
 game's pixels would be 1 wide and the rest 2. Blending everything is soft. Best is both: whole enlargement, blended only

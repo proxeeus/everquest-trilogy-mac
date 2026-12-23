@@ -159,6 +159,15 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     searched a large hash table. It now tries a small table of recent targets first and leaves the rest to `go_far`. In a
     test program jumps take 0.54 s instead of 0.69 (60 million), Windows calls about 3% longer. Six threads jumping at
     once, with callbacks and longjmp: same results as before. Not yet measured in the game.
+30. The stone interface at every size (`eqclient.c` `pe2_eq_page`, `d3d7.m`, `ddraw.m`). It is a page of 640x480 pixels that the client
+    puts in the middle of a larger size (SCREENS SAME on), so it was a quarter of the height at 3024x1890. While
+    `0x6b6504` says such a page is up, all drawing on the back buffer is enlarged about the middle, as much as fits: vertices
+    in the vertex shader, clip rectangles and clears, and the 2D copies (shader `fg`). The 3D view in the page is drawn at the
+    screen's own pixels (1575x1260 instead of 400x320), and the pointer is brought back to page positions. The scale is seldom
+    whole: a 2D pixel keeps hard edges and is mixed with its neighbour only where a screen pixel lies over both, without the
+    see-through colour. The half pixel Direct3D 7 adds is left out there, or a gap opens at the view's top and left. `tests/draw/page.m`:
+    at four sizes and two depths no gap, nothing beside the page, and 3D the same as triangles made that much larger; it fails with
+    the half pixel put back or the see-through colour mixed in. Not yet tried in the world. Why this way: [STONE-UI.md](STONE-UI.md).
 
 ## Known gaps and tracing
 What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the

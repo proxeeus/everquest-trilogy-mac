@@ -508,6 +508,7 @@ NATIVE(ddsimpl, Blt, 6) {
     if (!rect_of(d, a[1], &dr)) return DD_OK;
     if (d->gpu_mem && blt_gpu(d, dr, a[2] ? S(a[2]) : 0, a[3], fl, fx)) return DD_OK;
     if (d->gpu_mem || (a[2] && S(a[2])->gpu_mem)) d3d7_finish();   /* a texture is copied when drawn with: nothing to wait for */
+    ddpage g; if (page_of(d, &g)) dr = (rc){page_edge(g.k, g.x, dr.l), page_edge(g.k, g.y, dr.t), page_edge(g.k, g.x, dr.r), page_edge(g.k, g.y, dr.b)};
     if (fl & 0x400) {                                   /* DDBLT_COLORFILL */
         uint32_t c = fx ? fx[20] : 0;
         int x0 = dr.l < 0 ? 0 : dr.l, y0 = dr.t < 0 ? 0 : dr.t, x1 = dr.r < d->w ? dr.r : d->w, bp = d->bpp / 8; if (x1 <= x0) return DD_OK;

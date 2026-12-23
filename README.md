@@ -59,9 +59,10 @@ app starts the client with `patchme` by itself. Its icon is the game's own, read
 and 3024x1890 are the sharpest, as each game pixel is a whole number of screen pixels; text at 3024x1890 is very small.
 In 2001 the two largest sizes were for game staff only; here every character has them.
 
-Press **F10** in the world for the view without the stone frame, which uses the whole size. The stone frame and the pages
-outside the world are 640x480 pictures: SCREENS SAME in Options shows them filling the window or in the middle of the
-larger size.
+The stone frame and the pages outside the world are 640x480 pictures, shown as large as the height allows at every size, with
+black at the sides. The 3D view inside the stone frame has the full sharpness of the size chosen. Leave SCREENS SAME on in
+Options: off, the client changes to 640x480 for the stone frame and the 3D view is coarse. Press **F10** in the world for the
+view without the stone frame, which uses the whole size.
 
 **Full screen:** the green button, Control-Command-F or View > Enter Full Screen. It is remembered. The window can also be
 dragged to any size.
