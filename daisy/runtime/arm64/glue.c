@@ -162,7 +162,7 @@ uint32_t a64_guest_alloca(uint32_t n) {
 }
 /* a call to an import stub: the native runs with the arguments above the return address, then the stub's stack
    adjustment is made (stdcall pops its arguments) and the return address is the next target */
-static uint32_t call_native(cpu_t *c, uint32_t t) {
+static __attribute__((noinline)) uint32_t call_native(cpu_t *c, uint32_t t) {
     uint8_t *M = pe2_mem;
     uint32_t esp = c->r[ESP], off = t - PE2_STUBS, ret;
     if (off >= STUB_NATIVE_END) {
@@ -193,15 +193,23 @@ static uint32_t call_native(cpu_t *c, uint32_t t) {
     return ret;
 }
 
-void a64_go(cpu_t *c) {
+/* The targets jumped to lately: address << 32 | where its function lies in this image. The block map is large and its hash
+   scatters it, and never changes once made, so an entry stays right; each is one word, so threads can share them. */
+#define RECENT 4096
+static uint64_t g_recent[RECENT];
+static inline uint64_t *recent(uint32_t t) { return &g_recent[(t ^ t >> 12) & (RECENT - 1)]; }
+
+/* everything but a jump to a block used lately. Apart from a64_go: inlined there, this made every jump save fourteen
+   registers and look up three thread variables, 13% of the main thread in a crowd */
+static __attribute__((noinline)) void go_far(cpu_t *c) {
     uint32_t t = c->eip;
     for (;;) {
         /* a safepoint: every return, indirect branch and native call passes here with the registers in cpu_t */
         if (__builtin_expect(__atomic_load_n(c->poll, __ATOMIC_RELAXED), 0)) { c->eip = t; a64_safepoint(c); }
+        if (t - PE2_STUBS < STUB_END) { t = call_native(c, t); continue; }   /* before the map, which holds no stub */
         blk_fn f = lookup(t);
-        if (f) MUSTTAIL return f(c);
+        if (f) { __atomic_store_n(recent(t), (uint64_t)t << 32 | (uint32_t)((uint64_t)(uintptr_t)f - pe2_img_lo), __ATOMIC_RELAXED); MUSTTAIL return f(c); }
         if (t == SENTINEL) return;                        /* the end of a native -> guest call */
-        if (t - PE2_STUBS < STUB_END) { t = call_native(c, t); continue; }
         /* not a block start: a thunk the program built (Delphi, ATL), or a target that was never found as code */
         fixres r = pe2_fix_target(t, 0);
         if (r.ecx >> 32) c->r[ECX] = (uint32_t)r.ecx;
@@ -218,6 +226,12 @@ void a64_go(cpu_t *c) {
         }
         t = (uint32_t)r.target;
     }
+}
+
+void a64_go(cpu_t *c) {
+    uint32_t t = c->eip; uint64_t e = __atomic_load_n(recent(t), __ATOMIC_RELAXED);
+    if (__builtin_expect((uint32_t)(e >> 32) == t && (uint32_t)e && !__atomic_load_n(c->poll, __ATOMIC_RELAXED), 1)) { blk_fn f = (blk_fn)(uintptr_t)(pe2_img_lo + (uint32_t)e); MUSTTAIL return f(c); }
+    MUSTTAIL return go_far(c);
 }
 
 /* the collector's stop (runtime/tstate.h, k32_core.c) is the Windows route's: a runtime without it (the 32-bit Mac

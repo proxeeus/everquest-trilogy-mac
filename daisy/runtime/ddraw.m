@@ -178,17 +178,18 @@ static IOSurfaceRef ring_next(dddev *d, int w, int h) {
     }
     return d->ring[d->rcur = (d->rcur + 1) % 3];
 }
-static void put_up(dddev *d, IOSurfaceRef o) {
-    CFRetain(o); CALayer *ly = d->ly;
-    dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.contents = (id)o; [CATransaction commit]; CFRelease(o); });
-    d->last_show = mach_absolute_time(); d->dirty = 0;
+static void on_layer(CALayer *ly, IOSurfaceRef o) {
+    CFRetain(o); dispatch_async(dispatch_get_main_queue(), ^{ [CATransaction begin]; [CATransaction setDisableActions:YES]; ly.contents = (id)o; [CATransaction commit]; CFRelease(o); });
 }
+static void put_up(dddev *d, IOSurfaceRef o) { on_layer(d->ly, o); d->last_show = mach_absolute_time(); d->dirty = 0; }
 /* a full-screen program's flip: the GPU itself draws the finished back buffer into the picture, with the frame's own
-   work (at 3024x1890 the processor's copy is 23 million bytes a frame). Ends the frame. 0: show() has to do it */
+   work (at 3024x1890 the processor's copy is 23 million bytes a frame). Ends the frame: the picture goes up when the GPU has
+   drawn it, and the program does not wait for that. 0: show() has to do it */
 static int show_gpu(dddev *d, ddsurf *s) {
     if (!d || !(d->coop & 0x11)) return 0;
     pthread_mutex_lock(&d->mu); attach_layer(d); int ok = 0;
-    if (d->ly) { IOSurfaceRef o = ring_next(d, s->w, s->h); ok = o && d3d7_copy(s, o, &d->ringtex[d->rcur]); d3d7_finish(); if (ok) put_up(d, o); }
+    if (d->ly) { IOSurfaceRef o = ring_next(d, s->w, s->h); ok = o && d3d7_copy(s, o, &d->ringtex[d->rcur]);
+        if (ok) { CALayer *ly = d->ly; CFRetain(o); d->last_show = mach_absolute_time(); d->dirty = 0; d3d7_submit(^{ on_layer(ly, o); CFRelease(o); }); } else d3d7_finish(); }
     pthread_mutex_unlock(&d->mu); return ok;
 }
 static void show(dddev *d) {
@@ -490,12 +491,23 @@ static void blit(ddsurf *d, rc dr, ddsurf *s, rc sr, int key, uint32_t klo, uint
 }
 static int ops(void) { static int l = -1, n; if (l < 0) l = getenv("DAISY_DD_TRACE") && atoi(getenv("DAISY_DD_TRACE")) > 1; return l && n++ < 4000; }
 /* where a blit onto a windowed game's primary lands: the program gives desktop coordinates already */
+/* the same Blt by the GPU, when it is only a fill or a copy of the same size */
+static int blt_gpu(ddsurf *d, rc dr, ddsurf *s, uint32_t from, uint32_t fl, const uint32_t *fx) {
+    if (d->primary) return 0; int w = dr.r - dr.l, h = dr.b - dr.t;
+    if (fl & 0x400) return d3d7_blt(d, dr.l, dr.t, w, h, 0, 0, 0, 0, 0, 0, fx ? fx[20] : 0);
+    rc sr; if (!s || !s->px || !rect_of(s, from, &sr) || sr.r - sr.l != w || sr.b - sr.t != h || ((fl & 0x800) && fx && (fx[1] & 6))) return 0;
+    int key = 0; uint32_t klo = 0, khi = 0;
+    if ((fl & 0x10000) && fx) { key = 1; klo = fx[23]; khi = fx[24]; } else if ((fl & 0x8000) && s->has_srckey) { key = 1; klo = s->srckey_lo; khi = s->srckey_hi; }
+    return d3d7_blt(d, dr.l, dr.t, w, h, s, sr.l, sr.t, key, klo, khi < klo ? klo : khi, 0);
+}
 NATIVE(ddsimpl, Blt, 6) {
     ddsurf *d = S(a[0]); if (!d->px) return DDERR_GENERIC;
-    if (d->gpu_mem || (a[2] && S(a[2])->gpu_mem)) d3d7_finish(); d->uniq++;   /* a texture is copied when drawn with: nothing to wait for */
     if (ops()) { const int32_t *q = P(a[1]), *z = P(a[3]); fprintf(stderr, "ddraw: Blt to %p%s px %p [%d %d %d %d] from %p [%d %d %d %d] flags %#x\n", d, d->primary ? " (primary)" : "", d->px, q ? q[0] : -1, q ? q[1] : -1, q ? q[2] : -1, q ? q[3] : -1, a[2] ? (void *)S(a[2]) : 0, z ? z[0] : -1, z ? z[1] : -1, z ? z[2] : -1, z ? z[3] : -1, a[4]); }
     uint32_t fl = a[4]; const uint32_t *fx = P(a[5]); rc dr;
+    d->uniq++;
     if (!rect_of(d, a[1], &dr)) return DD_OK;
+    if (d->gpu_mem && blt_gpu(d, dr, a[2] ? S(a[2]) : 0, a[3], fl, fx)) return DD_OK;
+    if (d->gpu_mem || (a[2] && S(a[2])->gpu_mem)) d3d7_finish();   /* a texture is copied when drawn with: nothing to wait for */
     if (fl & 0x400) {                                   /* DDBLT_COLORFILL */
         uint32_t c = fx ? fx[20] : 0;
         int x0 = dr.l < 0 ? 0 : dr.l, y0 = dr.t < 0 ? 0 : dr.t, x1 = dr.r < d->w ? dr.r : d->w, bp = d->bpp / 8; if (x1 <= x0) return DD_OK;
@@ -542,7 +554,16 @@ static void tick60(void) {
     uint64_t ns = mach_absolute_time() * tb.numer / tb.denom, per = 1000000000ull / 60;
     if (ns < last + per) usleep((useconds_t)((last + per - ns) / 1000)); last = ns < last + per ? last + per : ns;
 }
+/* frames a second, for scripts/measure.py: every 5 seconds the last 5 go to ~/Library/Logs/DAISY/fps */
+static void count_frame(void) {
+    static uint64_t from, last, worst; static int n; uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!from) { from = last = t; return; }
+    n++; if (t - last > worst) worst = t - last; last = t; if (t - from < 5000000000ull) return;
+    char p[1024]; snprintf(p, sizeof p, "%s/Library/Logs/DAISY/fps", getenv("HOME") ?: ""); FILE *f = fopen(p, "w");
+    if (f) { fprintf(f, "%.1f frames a second, the longest frame %.0f ms\n", n * 1e9 / (double)(t - from), (double)worst / 1e6); fclose(f); }
+    from = t; n = 0; worst = 0;
+}
 NATIVE(ddsimpl, Flip, 3) {
+    count_frame();
     if (ops()) fprintf(stderr, "ddraw: Flip %p override %#x flags %#x\n", S(a[0]), a[1], a[2]);
     ddsurf *f = S(a[0]); if (!f->primary || f->chain_n < 2) { if (f->dd) show(f->dd); return DD_OK; }
     /* the pictures move one step along the chain; the objects stay where the program holds them */

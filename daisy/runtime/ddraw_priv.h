@@ -53,5 +53,7 @@ uint32_t dd_px_to_bgra(const ddsurf *s, uint32_t v);  /* a pixel as 0xAARRGGBB, 
 /* d3d7.m */
 uint32_t d3d7_interface(dddev *d);                    /* IDirect3D7, a reference added */
 void     d3d7_finish(void);                           /* wait for all drawing: before the CPU touches a target's pixels */
-int      d3d7_copy(ddsurf *s, IOSurfaceRef to, void **tex);   /* have the GPU draw a target into a picture for the screen, as the last thing before d3d7_finish; 0: it cannot */
+int      d3d7_copy(ddsurf *s, IOSurfaceRef to, void **tex);   /* have the GPU draw a target into a picture for the screen, as the last thing in a frame; 0: it cannot */
+void     d3d7_submit(void (^done)(void));            /* the frame is complete: hand it to the GPU without waiting; done: when it is drawn */
+int      d3d7_blt(ddsurf *d, int x, int y, int w, int h, ddsurf *s, int sx, int sy, int key, uint32_t klo, uint32_t khi, uint32_t color);   /* a 2D copy or fill (s = 0) in the GPU's turn; 0: finish, and do it here */
 void     d3d7_forget(ddsurf *s);                      /* a surface's pixels are going away */

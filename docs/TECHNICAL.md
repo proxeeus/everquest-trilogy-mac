@@ -116,6 +116,50 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     taken, which 004f9320 does first. Found and tested with the client's own mount, open and unmount called from the
     runtime without logging in: 120 of 200 random runs ended in the endless search before, none of the same 200 now.
 
+25. Speed with many characters in view, part 1: drawing (`d3d7.m`). In Kael and the Temple of Veeshan with a raid's worth of
+    bots, 6 to 7.5% of the main thread went to waiting for the GPU in the middle of a frame. The client keeps the triangles
+    of all textures in one array of up to 40000 vertices and draws one texture at a time, so each draw copied nearly the
+    whole array, and the 32 MB buffer they go to filled up. A triangle list now takes only the vertices it uses, a full
+    buffer is followed by another without waiting, and pipelines, depth states and samplers are looked up in short lists.
+    `tests/draw/run.sh` draws made-up crowds with the version before and this one: every pixel is the same.
+
+26. Speed with many characters in view, part 2: the engine's busiest functions (`pe2mac/lift_a64.py`, class Whole;
+    `runtime/whole/3b6211f3.txt`). Translated code is one C function for each basic block, with registers, flags and the x87
+    stack in memory between them. In a crowd over 70% of the main thread is the engine's own arithmetic: light, hidden faces
+    and vertices of characters, their skeletons, particles, the queue of single polygons, and collision. The 74 functions
+    listed are now translated whole: the same instructions with the same rounding, but registers, flags and x87 values are C
+    variables, loops are loops, and small callees are written in place. The block versions stay, so every address is still a
+    valid target. Memory accesses in them are plain ones, without the ordering against other threads the rest has, so only
+    functions that compute on the drawing thread's data may be listed. `DAISY_A64_WHOLE=0 scripts/build.sh` builds without.
+    `tests/whole/run.sh` runs both versions on the same made-up memory and compares registers, flags, x87 and every page
+    touched: none different; 80% of the places in the listed code are reached (it names the functions with gaps, 10001eee,
+    1003b59c and 10004bf1 the largest). It found one fault on the way: a signalling NaN loaded and stored again stayed one,
+    as the compiler drops (float)(double)f; the load now quiets it outright. On a character's mesh of 500 vertices: light 162 to 25 us, hidden
+    faces 42 to 7 us, vertices 19 to 4.5 us.
+
+27. Glass and spells that flickered in crowds (`d3d7.m`, `see_through`). See-through polygons leave no depth behind, so the
+    engine keeps them until the solid ones are drawn. Its list holds 10000 polygons or 40000 vertices; when it is full the
+    engine draws it at once, and solid polygons drawn later paint over it, or not, from one frame to the next. What such an
+    early call draws is now held and drawn when the scene's own turn for see-through polygons comes. A scene that never fills
+    the list is drawn as before. Found by reading the client and reproduced offscreen (`tests/draw/overflow.m`); the list did fill up in a raid in the
+    Temple of Veeshan (23 December 2026): the log says "more see-through polygons in a scene" when a scene fills the list.
+
+28. The interface no longer waits for the 3D picture (`d3d7.m`, `ddraw.m`). The client copies the parts of its interface over
+    each finished 3D picture with DirectDraw (t3dOverlayApply 100493bf), and blacks out areas the same way (t3dClearRenderToBlack).
+    The processor did that, so it waited for the GPU in every frame: 2 to 15% of the main thread, and again at the flip.
+    Fills and copies of the same size are now drawn by the GPU in their turn (`d3d7_blt`), colour key and all, and a
+    full-screen flip hands the frame over and goes on with the next (`d3d7_submit`), with one frame under way at most. The
+    picture goes up when the GPU has drawn it, as before. Whatever reads or writes a target's pixels with the processor
+    (screenshots) still waits for everything first; the login screens, which have no 3D, are drawn as they were.
+    `tests/draw/blt.m`: random copies and fills on 16 and 32 bit pictures, same pixels as the processor's. In the Temple of
+    Veeshan the waits went from 8 to 13% of the main thread to under 1%. `scripts/measure.py` now shows frames a second too.
+29. Jumps between blocks (`runtime/arm64/glue.c`, `a64_go`). Returns, calls through pointers and calls of Windows functions
+    all pass here; with the thread variables it cost 10 to 13% of the main thread in a crowd. The compiler had put the
+    handling of Windows calls inside it, so every jump saved all registers and looked up three thread variables, and then
+    searched a large hash table. It now tries a small table of recent targets first and leaves the rest to `go_far`. In a
+    test program jumps take 0.54 s instead of 0.69 (60 million), Windows calls about 3% longer. Six threads jumping at
+    once, with callbacks and longjmp: same results as before. Not yet measured in the game.
+
 ## Known gaps and tracing
 What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the
 newest run is kept, so after a crash read it (or copy it) before starting the client again. A quit with exit code 73

@@ -20,6 +20,7 @@
 /tests/negtab/run*/
 /tests/negtab/build*/
 /tests/fonts/rend
+/tests/whole/build/
 __pycache__/
 *.exe
 *.dll
