@@ -136,6 +136,13 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     gaps, 10001eee, 1003b59c and 10004bf1 the largest). On a character's mesh of 500 vertices: light 162 to 25 us, hidden
     faces 42 to 7 us, vertices 19 to 4.5 us.
 
+27. Glass and spells that flickered in crowds (`d3d7.m`, `see_through`). See-through polygons leave no depth behind, so the
+    engine keeps them until the solid ones are drawn. Its list holds 10000 polygons or 40000 vertices; when it is full the
+    engine draws it at once, and solid polygons drawn later paint over it, or not, from one frame to the next. What such an
+    early call draws is now held and drawn when the scene's own turn for see-through polygons comes. A scene that never fills
+    the list is drawn as before. From reading the client: the fault is reproduced offscreen (`tests/draw/overflow.m`), not in
+    the game; the log says "more see-through polygons in a scene" when a scene fills the list.
+
 ## Known gaps and tracing
 What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the
 newest run is kept, so after a crash read it (or copy it) before starting the client again. A quit with exit code 73

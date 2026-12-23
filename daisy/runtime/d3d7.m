@@ -108,7 +108,8 @@ static int gpu(void) {
     g_white = [g_mtl newTextureWithDescriptor:td]; uint32_t w = 0xFFFFFFFF; [g_white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&w bytesPerRow:4];
     return 1;
 }
-static void end_pass(void) { if (g_enc) { [g_enc endEncoding]; [g_enc release]; g_enc = nil; g_enc_rt = g_enc_z = 0; } }
+static void draw_held(void);
+static void end_pass(void) { if (g_enc) { draw_held(); [g_enc endEncoding]; [g_enc release]; g_enc = nil; g_enc_rt = g_enc_z = 0; } }
 void d3d7_finish(void) {
     if (!g_cb) return;
     end_pass(); [g_cb commit]; [g_cb waitUntilCompleted];
@@ -231,13 +232,14 @@ static id<MTLTexture> texture_of(ddsurf *s) {
 }
 static void bgra(uint32_t c, float *o) { o[0] = ((c >> 16) & 255) / 255.f; o[1] = ((c >> 8) & 255) / 255.f; o[2] = (c & 255) / 255.f; o[3] = (c >> 24) / 255.f; }
 static float asf(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
-static int scissor(d3dev *d, int x0, int y0, int x1, int y1) {
+static int scissor_of(d3dev *d, int x0, int y0, int x1, int y1, MTLScissorRect *r) {
     int vx = (int)d->vp[0], vy = (int)d->vp[1], vw = (int)d->vp[2], vh = (int)d->vp[3];
     if (vw > 0 && vh > 0) { if (x0 < vx) x0 = vx; if (y0 < vy) y0 = vy; if (x1 > vx + vw) x1 = vx + vw; if (y1 > vy + vh) y1 = vy + vh; }
     if (x0 < 0) x0 = 0; if (y0 < 0) y0 = 0; if (x1 > d->rt->w) x1 = d->rt->w; if (y1 > d->rt->h) y1 = d->rt->h;
     if (x1 <= x0 || y1 <= y0) return 0;
-    [g_enc setScissorRect:(MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}]; return 1;
+    *r = (MTLScissorRect){(NSUInteger)x0, (NSUInteger)y0, (NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0)}; return 1;
 }
+static int scissor(d3dev *d, int x0, int y0, int x1, int y1) { MTLScissorRect r; if (!scissor_of(d, x0, y0, x1, y1, &r)) return 0; [g_enc setScissorRect:r]; return 1; }
 
 /* ---------------- drawing ---------------- */
 static uint32_t fvf_stride(uint32_t f) {
@@ -263,6 +265,43 @@ static uint32_t used_vertices(const uint16_t *idx, uint32_t ni, uint32_t hi) {
     static uint32_t seen[65536], now; uint32_t n = 0; if (!++now) { memset(seen, 0, sizeof seen); now = 1; }
     for (uint32_t i = 0; i < ni; i++) { uint32_t x = idx[i] > hi ? hi : idx[i]; if (seen[x] != now) { seen[x] = now; g_slot[x] = (uint16_t)n; g_used[n++] = (uint16_t)x; } }
     return n;
+}
+/* One draw, ready for the GPU. Pipelines, depth states, samplers and buffers are kept for good; a held draw keeps its textures. */
+typedef struct { id<MTLRenderPipelineState> ps; id<MTLDepthStencilState> ds; id<MTLBuffer> vb; id<MTLTexture> tex[2]; id<MTLSamplerState> ss[2];
+    MTLScissorRect sc; MTLCullMode cull; MTLTriangleFillMode fill; MTLPrimitiveType prim; uint32_t va, ia, in, cnt; uni u; } cmd;
+static void encode(const cmd *c) {
+    [g_enc setScissorRect:c->sc]; [g_enc setRenderPipelineState:c->ps]; if (c->ds) [g_enc setDepthStencilState:c->ds];
+    [g_enc setFrontFacingWinding:MTLWindingClockwise]; [g_enc setCullMode:c->cull]; [g_enc setTriangleFillMode:c->fill];
+    [g_enc setVertexBuffer:c->vb offset:c->va atIndex:0]; [g_enc setVertexBytes:&c->u length:sizeof c->u atIndex:1]; [g_enc setFragmentBytes:&c->u length:sizeof c->u atIndex:1];
+    for (NSUInteger k = 0; k < 2; k++) { [g_enc setFragmentTexture:c->tex[k] atIndex:k]; [g_enc setFragmentSamplerState:c->ss[k] atIndex:k]; }
+    if (c->in) [g_enc drawIndexedPrimitives:c->prim indexCount:c->in indexType:MTLIndexTypeUInt16 indexBuffer:c->vb indexBufferOffset:c->ia];
+    else [g_enc drawPrimitives:c->prim vertexStart:0 vertexCount:c->cnt];
+}
+/* The 2001 engine keeps see-through polygons (glass, spells) until all solid ones are drawn, as they leave no depth behind:
+   what is drawn after them paints over them. Its list holds 10000. When a scene has more, the engine draws the full list at
+   once (10046165), in the middle of the solid ones, and glass and spells vanish behind walls drawn later, or not, from one frame
+   to the next. So what such an early call draws is held here, and drawn when the scene's own turn for them comes, before the
+   rest of the list. Nothing changes in a scene that never fills the list. */
+static cmd *g_held; static uint32_t g_nheld, g_held_room; static int g_hold;
+static void draw_held(void) {
+    uint32_t n = g_nheld; g_nheld = 0;
+    for (uint32_t i = 0; i < n; i++) { encode(g_held + i); for (int k = 0; k < 2; k++) [g_held[i].tex[k] release]; }
+}
+static void hold(const cmd *c) {
+    if (g_nheld == g_held_room) { g_held_room = g_held_room ? g_held_room * 2 : 256; g_held = realloc(g_held, g_held_room * sizeof *g_held); }
+    g_held[g_nheld++] = *c; for (int k = 0; k < 2; k++) [c->tex[k] retain];
+}
+/* 10046165 starts and ends with a SetRenderState of its own. ret: where that call returns to; who: where 10046165 does (both
+   from the engine's start) */
+static void see_through(uint32_t ret, uint32_t who) {
+    if (ret == 0x466c6) { g_hold = 0; return; }
+    if (ret != 0x4640d) return;
+    g_hold = who == 0x45e81 || who == 0x48178 || who == 0x481a4 || who == 0x48687 || who == 0x486b3;   /* the five that found the list full */
+    if (g_hold) ONCE("more see-through polygons in a scene than the engine's list holds: drawn after the solid ones\n"); else draw_held();
+}
+static uint32_t engine(void) {   /* where eqgfx_dx7.dll of 2001 is, or 0 */
+    static uint32_t at = 1; if (at != 1) return at; at = pe2_module_by_name("eqgfx_dx7.dll"); if (!at) return 0;
+    uint32_t pe = *(uint32_t *)P(at + 0x3c); if (pe >= 0x1000 || *(uint32_t *)P(at + pe + 8) != 0x3b6211f3u) at = 0; return at;
 }
 static uint32_t draw(d3dev *d, uint32_t prim, uint32_t fvf, const uint8_t *v, uint32_t nv, const uint16_t *idx, uint32_t ni) {
     if (!v || !nv || prim < 1 || prim > 6) return D3D_OK;
@@ -295,15 +334,12 @@ static uint32_t draw(d3dev *d, uint32_t prim, uint32_t fvf, const uint8_t *v, ui
         for (int k = 0; k < 2; k++) { const uint32_t *t = d->s.ts[k]; for (int j = 0; j < 6; j++) u.op[k][j] = (int32_t)t[1 + j]; u.bias[k] = asf(t[19]); }
         int zon = d->rt->zbuf && rs[7];
         id<MTLRenderPipelineState> ps = pipeline(0, ((id<MTLTexture>)d->rt->rt).pixelFormat, d->rt->zbuf != 0, rs[27] != 0, rs[19], rs[20], 1); if (!ps) return 0x80004005u;
-        if (!scissor(d, 0, 0, d->rt->w, d->rt->h)) return D3D_OK;
-        [g_enc setRenderPipelineState:ps]; if (d->rt->zbuf) [g_enc setDepthStencilState:depth_state(zon ? rs[23] : 8, zon && rs[14])];
-        [g_enc setFrontFacingWinding:MTLWindingClockwise]; [g_enc setCullMode:rs[22] == 3 ? MTLCullModeBack : rs[22] == 2 ? MTLCullModeFront : MTLCullModeNone];
-        [g_enc setTriangleFillMode:rs[8] == 2 ? MTLTriangleFillModeLines : MTLTriangleFillModeFill];
-        [g_enc setVertexBuffer:g_ring offset:va atIndex:0]; [g_enc setVertexBytes:&u length:sizeof u atIndex:1]; [g_enc setFragmentBytes:&u length:sizeof u atIndex:1];
-        for (int k = 0; k < 2; k++) { [g_enc setFragmentTexture:texture_of(d->tex[k]) atIndex:(NSUInteger)k]; [g_enc setFragmentSamplerState:sampler(d->s.ts[k]) atIndex:(NSUInteger)k]; }
+        cmd c = {.ps = ps, .ds = d->rt->zbuf ? depth_state(zon ? rs[23] : 8, zon && rs[14]) : nil, .vb = g_ring, .va = va, .ia = ia, .in = in, .cnt = cnt, .u = u};
+        if (!scissor_of(d, 0, 0, d->rt->w, d->rt->h, &c.sc)) return D3D_OK;
+        c.cull = rs[22] == 3 ? MTLCullModeBack : rs[22] == 2 ? MTLCullModeFront : MTLCullModeNone; c.fill = rs[8] == 2 ? MTLTriangleFillModeLines : MTLTriangleFillModeFill;
+        for (int k = 0; k < 2; k++) { c.tex[k] = texture_of(d->tex[k]); c.ss[k] = sampler(d->s.ts[k]); }
         static const MTLPrimitiveType pt[] = {0, MTLPrimitiveTypePoint, MTLPrimitiveTypeLine, MTLPrimitiveTypeLineStrip, MTLPrimitiveTypeTriangle, MTLPrimitiveTypeTriangleStrip, MTLPrimitiveTypeTriangle};
-        if (in) [g_enc drawIndexedPrimitives:pt[prim] indexCount:in indexType:MTLIndexTypeUInt16 indexBuffer:g_ring indexBufferOffset:ia];
-        else [g_enc drawPrimitives:pt[prim] vertexStart:0 vertexCount:cnt];
+        c.prim = pt[prim]; if (g_hold) hold(&c); else encode(&c);
         d->rt->uniq++;
     }
     return D3D_OK;
@@ -401,6 +437,7 @@ NATIVE(d3dv7impl, Clear, 7) {
     d3dev *d = V(a[0]); uint32_t n = a[1], fl = a[3]; const int32_t *rc = P(a[2]); if (!d->rt) return D3DERR_INVALID; if (!d->rt->zbuf) fl &= ~2u; if (!(fl & 3)) return D3D_OK;
     @autoreleasepool {
         if (!begin(d)) return 0x80004005u;
+        draw_held();
         id<MTLRenderPipelineState> ps = pipeline(1, ((id<MTLTexture>)d->rt->rt).pixelFormat, d->rt->zbuf != 0, 0, 0, 0, fl & 1); if (!ps) return 0x80004005u;
         float z = asf(a[5]), c[4]; bgra(a[4], c); if (!(z >= 0 && z <= 1)) z = 1;
         [g_enc setRenderPipelineState:ps]; if (d->rt->zbuf) [g_enc setDepthStencilState:depth_state(8, (fl & 2) != 0)]; [g_enc setCullMode:MTLCullModeNone]; [g_enc setTriangleFillMode:MTLTriangleFillModeFill];
@@ -422,7 +459,9 @@ NATIVE(d3dv7impl, SetMaterial, 2) { if (a[1]) memcpy(V(a[0])->mat, P(a[1]), 68);
 NATIVE(d3dv7impl, GetMaterial, 2) { if (a[1]) memcpy(P(a[1]), V(a[0])->mat, 68); return D3D_OK; }
 NATIVE(d3dv7impl, SetLight, 3) { return D3D_OK; }
 NATIVE(d3dv7impl, GetLight, 3) { if (a[2]) memset(P(a[2]), 0, 104); return D3D_OK; }
-NATIVE(d3dv7impl, SetRenderState, 3) { if (a[1] < 160) V(a[0])->s.rs[a[1]] = a[2]; return D3D_OK; }
+NATIVE(d3dv7impl, SetRenderState, 3) {
+    if ((a[1] == 27 || a[1] == 15) && engine()) see_through(a[-1] - engine(), a[8] - engine());   /* a[-1]: the call's return address; a[3..7]: what 10046165 saved */
+    if (a[1] < 160) V(a[0])->s.rs[a[1]] = a[2]; return D3D_OK; }
 NATIVE(d3dv7impl, GetRenderState, 3) { if (!a[2]) return D3DERR_INVALID; *(uint32_t *)P(a[2]) = a[1] < 160 ? V(a[0])->s.rs[a[1]] : 0; return D3D_OK; }
 /* state blocks hold every state; a recorded one holds what was set when recording ended */
 static uint32_t block_new(d3dev *d) { for (uint32_t i = 1; i < 256; i++) if (!d->blocks[i]) { d->blocks[i] = malloc(sizeof(state)); *d->blocks[i] = d->s; return i; } return 0; }
