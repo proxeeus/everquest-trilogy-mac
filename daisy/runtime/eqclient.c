@@ -29,9 +29,14 @@
       by those links (004f9320), and once a sound of snd1.pfs has played (a hit, a jump, a door) snd9.pfs can end up
       followed by itself. The packs are mounted again on top of that, and the first sound that is in none of them is
       looked for forever (004f9a4e). The links are now put right before each pack is taken out, under the packs' own
-      lock (006f0368), which both mounting and unmounting take first. */
+      lock (006f0368), which both mounting and unmounting take first.
+
+   6. The stone interface at every size. It is a page of 640x480 pixels, which the client puts in the middle of a larger
+      screen (SCREENS SAME on): a quarter of the height at 3024x1890. 006b6504 is the size's number while such a page is up
+      and 0 otherwise (0040e58b). All that is drawn on the screen then is shown as large as fits (d3d7.m, ddraw.m). */
 #include "pe2.h"
 #include <CoreGraphics/CoreGraphics.h>
+#include <math.h>
 
 static uint32_t rd(uint32_t a) { uint32_t v; memcpy(&v, P(a), 4); return v; }
 static int client(void) {
@@ -85,6 +90,16 @@ void pe2_eq_lock(uint32_t cs, int held) {
     uint32_t net = rd(0x6ecca8), game = rd(0x6efe2c); if (net && cs == net + 0xe4 && game && rd(game + 4) == 5) close_bags();
 }
 
+/* ---------------- the stone page ---------------- */
+extern uint32_t pe2_imm[33];
+/* 1: a page is up on a screen of w x h, and a place p on it is shown at p * k + x, p * k + y */
+int pe2_eq_page(int w, int h, double *k, double *x, double *y) {
+    if (!pe2_eq_on) return 0; uint32_t mode = rd(0x6b6504); if (mode < 1 || mode > 4) return 0;
+    const uint32_t *e = pe2_imm + (mode - 1) * 8; if ((int)e[0] != w || (int)e[1] != h) return 0;
+    double a = w / 640., b = h / 480.; *k = a < b ? a : b; if (*k <= 1) return 0;
+    *x = (w - 640 * *k) / 2 - (int)e[2] * *k; *y = (h - 480 * *k) / 2 - (int)e[3] * *k; return 1;
+}
+
 /* ---------------- the pointer ---------------- */
 int pe2_eq_mouse(int32_t *dx, int32_t *dy) {      /* called each time the client reads the mouse: every frame */
     if (client()) { g_game = 1; pe2_eq_music(); }
@@ -93,7 +108,10 @@ int pe2_eq_mouse(int32_t *dx, int32_t *dy) {      /* called each time the client
     int w = (int)rd(0x6b63fc), h = (int)rd(0x6b6400), cx = (int)rd(0x6efc80), cy = (int)rd(0x6efc84), mul = (int)rd(0x6b6420), mx, my;
     if (w < 640 || h < 480 || w > 8192 || h > 8192) return 0;
     if (rd(0x58fc6c) == 2) { mx = w - 1; my = h - 1; }                                   /* in the world: the whole screen */
-    else { x -= (w - 640) / 2; y -= (h - 480) / 2; mx = 0x274; my = 0x1cb; }             /* a 640x480 page in the middle */
+    else {                                                                               /* a 640x480 page in the middle */
+        double k, ox, oy; if (pe2_eq_page(w, h, &k, &ox, &oy)) { x = (int)floor((x + .5 - ox) / k); y = (int)floor((y + .5 - oy) / k); }
+        x -= (w - 640) / 2; y -= (h - 480) / 2; mx = 0x274; my = 0x1cb;
+    }
     x = x < 0 ? 0 : x > mx ? mx : x; y = y < 0 ? 0 : y > my ? my : y; if (mul < 2) mul = 1;
     *dx = (x - cx) / mul; *dy = (y - cy) / mul; return 1;
 #else

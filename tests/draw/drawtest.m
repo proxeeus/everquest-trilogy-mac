@@ -10,6 +10,9 @@ uint8_t *pe2_mem; uint64_t pe2_img_lo, pe2_img_hi; __thread uint8_t *pe2_teb;
 uint32_t pe2_a32_bad(const void *p) { (void)p; return 0; } void *lo_alloc(uint32_t n, int z) { (void)z; return calloc(1, n); } void lo_free(void *p) { (void)p; } char *lo_strdup(const char *s) { return strdup(s); }
 uint32_t com_vtable(const char *a, const char *const *m, uint32_t n) { (void)a; (void)m; (void)n; return 1; } void *com_new(uint32_t v, uint32_t n) { (void)v; return calloc(1, n); } uint64_t pe2_callback(uint32_t o, const uint32_t *a, uint32_t n) { (void)o; (void)a; (void)n; return 0; }
 uint32_t pe2_module_by_name(const char *n) { (void)n; return 0; }
+#ifndef NO_PAGE
+int pe2_eq_page(int w, int h, double *k, double *x, double *y) { (void)w; (void)h; (void)k; (void)x; (void)y; return 0; }
+#endif
 uint32_t dd_surface7(ddsurf *s) { (void)s; return 0; } uint32_t dd_device7(dddev *d) { (void)d; return 0; } uint32_t dd_px_to_bgra(const ddsurf *s, uint32_t v) { (void)s; return v; }
 static double ms(void) { static mach_timebase_info_data_t t; if (!t.denom) mach_timebase_info(&t); return (double)mach_absolute_time() * 1e-6 * t.numer / t.denom; }
 static uint32_t rs = 1; static uint32_t rnd(uint32_t n) { rs = rs * 1664525u + 1013904223u; return (rs >> 8) % n; }
