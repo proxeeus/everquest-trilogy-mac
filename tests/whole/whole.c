@@ -73,9 +73,16 @@ static void polygon(uint32_t f, uint32_t sp) {
     if (f == 0x100309c6) { put(sp + 4, C); put(sp + 8, rnd(20) ? n : 2); put(sp + 12, IN + 0x800); return; }
     put(sp + 4, C); put(sp + 8, 0); put(sp + 12, n); put(sp + 16, MAT); put(sp + 20, fl);
 }
+/* an object that lies in some regions of the world, each with its list of objects: taken out of them 1000121b, put in 100012cd */
+static void regions(uint32_t f, uint32_t sp) {
+    enum { W = 0x21000000, TAB = 0x21001000, REG = 0x21002000, INF = 0x21004000, LST = 0x21008000, OBJ = 0x21010000, IN = 0x21011000 }; uint32_t n = rnd(8), kind = rnd(4) ? 0x1e + rnd(2) : 0x20;
+    put(W + 0x24, TAB); put(OBJ, kind); put(OBJ + 0x24, n); put(OBJ + 0x28, 8); put(OBJ + 0x2c, IN);
+    for (uint32_t i = 0; i < 16; i++) { uint32_t r = REG + 0x80 * i, d = INF + 0x40 * i, l = LST + 0x100 * i, m = rnd(24), at = rnd(4) ? rnd(m + 1) : 99; put(TAB + 4 * i, r); put(r + 0x2c, d); put(d, rnd(6) ? rnd(2) ? 0x27 : 0x29 : 0x28); put(d + 0x10, m); put(d + 0x14, rnd(8) ? 32 : m); put(d + 0x18, l); for (uint32_t k = 0; k < 32; k++) put(l + 4 * k, k == at ? OBJ : OBJ + 0x1000 + 16 * rnd(64)); }
+    for (uint32_t i = 0; i < 8; i++) put(IN + 4 * i, rnd(16)); put(sp + 4, W); put(sp + 8, OBJ); if (f == 0x100012cd) { put(sp + 8, REG + 0x80 * rnd(16)); put(sp + 12, OBJ); }
+}
 static void shape(uint32_t f, uint32_t sp) {
     enum { O = 0x21000100, O2 = 0x21001100, ARR = 0x21002000, ARR2 = 0x21005000, DEF = 0x21007000, DEF2 = 0x21007100, INK = 0x21008000, SPR = 0x21009000, TEX = 0x2100a000, LIST = 0x2100b000, W = 0x21010000, V = 0x21018000, H = 0x21014000, BONE = 0x21015000, MODEL = 0x21016000 };
-    nset = 0; rk = 0; f = f - base + 0x10000000; if (f == 0x100477b9 || (f == 0x100309c6 && seed >> 50 & 1)) { polygon(f, sp); return; } if (f != 0x10040693 && f != 0x10041ee1 && f != 0x100427bb) return; uint32_t t = 5000 + rnd(5000);
+    nset = 0; rk = 0; f = f - base + 0x10000000; if (f == 0x1000121b || f == 0x100012cd) { if (seed >> 51 & 3) regions(f, sp); return; } if (f == 0x100477b9 || (f == 0x100309c6 && seed >> 50 & 1)) { polygon(f, sp); return; } if (f != 0x10040693 && f != 0x10041ee1 && f != 0x100427bb) return; uint32_t t = 5000 + rnd(5000);
     cloud(O2, ARR2, DEF2, INK, 0, t, 1 + rnd(4), rnd(6)); cloud(O, ARR, DEF, INK, rnd(2) ? O2 : 0, t, 1 + rnd(4), rnd(6));
     if (f == 0x10041ee1) { put(sp + 4, O + 0x14); return; }
     if (f == 0x100427bb) { put(sp + 4, O + 0x14); put(sp + 8, V + 0x4000); put(sp + 12, V + 0x4010); putf(sp + 16, rf(0, 1)); return; }

@@ -16,7 +16,8 @@ while time.time() < end:
     cpu = [l.split() for l in run('top', '-l', '8', '-s', '2', '-pid', p, '-stats', 'pid,cpu,mem').split('\n') if l.startswith(p)][1:]
     f = os.path.join(D, 'logs/sample.txt'); os.path.exists(f) and os.remove(f); run('sample', p, '5', '-file', f)
     if pid() != p or zone() != z or not os.path.exists(f): continue          # closed or zoned meanwhile: again
+    fps = os.path.expanduser('~/Library/Logs/DAISY/fps'); fps = open(fps).read().strip() if os.path.exists(fps) and time.time() - os.path.getmtime(fps) < 30 else 'frames not counted (an older client?)'
     log = [l for l in open(os.path.expanduser('~/Library/Logs/DAISY/eqgame.log'), errors='replace') if 'with a z-buffer' in l]
-    v = sorted(float(c[1]) for c in cpu); print(f'zone {z[0]}; {log[-1].split("target ")[-1].strip() if log else ""}\nprocessor: {v[len(v) // 2]:.0f}% of a core (from {v[0]:.0f} to {v[-1]:.0f}), memory {cpu[-1][2]}')
+    v = sorted(float(c[1]) for c in cpu); print(fps); print(f'zone {z[0]}; {log[-1].split("target ")[-1].strip() if log else ""}\nprocessor: {v[len(v) // 2]:.0f}% of a core (from {v[0]:.0f} to {v[-1]:.0f}), memory {cpu[-1][2]}')
     sys.stdout.flush(); subprocess.run([sys.executable, os.path.join(D, 'scripts/threads.py'), f]); break
 else: print('no zone entered in that time')

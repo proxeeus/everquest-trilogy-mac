@@ -11,6 +11,7 @@
 1003e738
 1003e858
 10050e01 ptr=100fc77c:1004efda
+10050e8c
 1003a79c ptr=100fc77c:1004efda
 10039be2 ptr=100fc77c:1004efda
 10038d6b
@@ -18,6 +19,15 @@
 1003d118
 1003cdf0
 1003b59c
+1003c119
+10036c98
+10036511
+100389df
+100385c0
+10038485
+10038527
+10050240
+10011408
 # characters: skeletons and their animation
 10031ddb
 10011d4c
@@ -38,6 +48,9 @@
 10041ee1
 100427bb
 10040693 ptr=100fc77c:1004efda
+1004609a inline
+10048b01
+10030e4a
 # what stops characters: spheres against polygons
 10003ca3
 1000405b ptr=100fc77c:1004efda
@@ -54,6 +67,12 @@
 10001a67 ptr=100fc77c:1004efda
 10004bf1
 10035058
+1000121b
+1000110a
+100012cd
+100070bc
+100072f8
+100192c4
 # small ones the rest call: roots, float to integer, sine tables
 1004efda inline
 1004ec36 inline

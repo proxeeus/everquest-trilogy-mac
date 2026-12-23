@@ -554,7 +554,16 @@ static void tick60(void) {
     uint64_t ns = mach_absolute_time() * tb.numer / tb.denom, per = 1000000000ull / 60;
     if (ns < last + per) usleep((useconds_t)((last + per - ns) / 1000)); last = ns < last + per ? last + per : ns;
 }
+/* frames a second, for scripts/measure.py: every 5 seconds the last 5 go to ~/Library/Logs/DAISY/fps */
+static void count_frame(void) {
+    static uint64_t from, last, worst; static int n; uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!from) { from = last = t; return; }
+    n++; if (t - last > worst) worst = t - last; last = t; if (t - from < 5000000000ull) return;
+    char p[1024]; snprintf(p, sizeof p, "%s/Library/Logs/DAISY/fps", getenv("HOME") ?: ""); FILE *f = fopen(p, "w");
+    if (f) { fprintf(f, "%.1f frames a second, the longest frame %.0f ms\n", n * 1e9 / (double)(t - from), (double)worst / 1e6); fclose(f); }
+    from = t; n = 0; worst = 0;
+}
 NATIVE(ddsimpl, Flip, 3) {
+    count_frame();
     if (ops()) fprintf(stderr, "ddraw: Flip %p override %#x flags %#x\n", S(a[0]), a[1], a[2]);
     ddsurf *f = S(a[0]); if (!f->primary || f->chain_n < 2) { if (f->dd) show(f->dd); return DD_OK; }
     /* the pictures move one step along the chain; the objects stay where the program holds them */

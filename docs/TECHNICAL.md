@@ -126,22 +126,23 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
 26. Speed with many characters in view, part 2: the engine's busiest functions (`pe2mac/lift_a64.py`, class Whole;
     `runtime/whole/3b6211f3.txt`). Translated code is one C function for each basic block, with registers, flags and the x87
     stack in memory between them. In a crowd over 70% of the main thread is the engine's own arithmetic: light, hidden faces
-    and vertices of characters, their skeletons, particles, the queue of single polygons, and collision. The 55 functions
+    and vertices of characters, their skeletons, particles, the queue of single polygons, and collision. The 74 functions
     listed are now translated whole: the same instructions with the same rounding, but registers, flags and x87 values are C
     variables, loops are loops, and small callees are written in place. The block versions stay, so every address is still a
     valid target. Memory accesses in them are plain ones, without the ordering against other threads the rest has, so only
     functions that compute on the drawing thread's data may be listed. `DAISY_A64_WHOLE=0 scripts/build.sh` builds without.
     `tests/whole/run.sh` runs both versions on the same made-up memory and compares registers, flags, x87 and every page
-    touched: 19092 cases, none different; 80% of the places in the listed code are reached (it names the functions with
-    gaps, 10001eee, 1003b59c and 10004bf1 the largest). On a character's mesh of 500 vertices: light 162 to 25 us, hidden
+    touched: none different; 80% of the places in the listed code are reached (it names the functions with gaps, 10001eee,
+    1003b59c and 10004bf1 the largest). It found one fault on the way: a signalling NaN loaded and stored again stayed one,
+    as the compiler drops (float)(double)f; the load now quiets it outright. On a character's mesh of 500 vertices: light 162 to 25 us, hidden
     faces 42 to 7 us, vertices 19 to 4.5 us.
 
 27. Glass and spells that flickered in crowds (`d3d7.m`, `see_through`). See-through polygons leave no depth behind, so the
     engine keeps them until the solid ones are drawn. Its list holds 10000 polygons or 40000 vertices; when it is full the
     engine draws it at once, and solid polygons drawn later paint over it, or not, from one frame to the next. What such an
     early call draws is now held and drawn when the scene's own turn for see-through polygons comes. A scene that never fills
-    the list is drawn as before. From reading the client: the fault is reproduced offscreen (`tests/draw/overflow.m`), not in
-    the game; the log says "more see-through polygons in a scene" when a scene fills the list.
+    the list is drawn as before. Found by reading the client and reproduced offscreen (`tests/draw/overflow.m`); the list did fill up in a raid in the
+    Temple of Veeshan (23 December 2026): the log says "more see-through polygons in a scene" when a scene fills the list.
 
 28. The interface no longer waits for the 3D picture (`d3d7.m`, `ddraw.m`). The client copies the parts of its interface over
     each finished 3D picture with DirectDraw (t3dOverlayApply 100493bf), and blacks out areas the same way (t3dClearRenderToBlack).
@@ -150,7 +151,8 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     full-screen flip hands the frame over and goes on with the next (`d3d7_submit`), with one frame under way at most. The
     picture goes up when the GPU has drawn it, as before. Whatever reads or writes a target's pixels with the processor
     (screenshots) still waits for everything first; the login screens, which have no 3D, are drawn as they were.
-    `tests/draw/blt.m`: random copies and fills on 16 and 32 bit pictures, same pixels as the processor's.
+    `tests/draw/blt.m`: random copies and fills on 16 and 32 bit pictures, same pixels as the processor's. In the Temple of
+    Veeshan the waits went from 8 to 13% of the main thread to under 1%. `scripts/measure.py` now shows frames a second too.
 
 ## Known gaps and tracing
 What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the

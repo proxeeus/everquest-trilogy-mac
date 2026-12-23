@@ -2783,6 +2783,10 @@ static __attribute__((noinline, cold)) double x87_div_odd(uint16_t fcw, double a
 static __attribute__((noinline, cold)) double x87_m32_odd(uint32_t u) { return x87_m32(u); }
 static inline double x87_mul_w(uint16_t fcw, double a, double b) { double r = a * b; if (__builtin_expect(fabs(r) >= 0x1p-1022, 1)) return r; return r == 0 ? r : x87_mul_odd(fcw, a, b); }
 static inline double x87_div_w(uint16_t fcw, double a, double b) { double r = a / b; if (__builtin_expect(fabs(r) >= 0x1p-1022, 1)) return r; return r == 0 ? r : x87_div_odd(fcw, a, b); }
+/* fld m32 quiets a signalling NaN. Said outright: with both in C variables the compiler turns (float)(double)f into f, and
+   what is stored again would still be signalling */
+static __attribute__((noinline, cold)) double x87_ldf_odd(uint32_t u) { return x87_m32(u | 0x400000u); }
+static inline double x87_ldf_w(uint32_t u) { float f; memcpy(&f, &u, 4); double d = f; return __builtin_expect(d == d, 1) ? d : x87_ldf_odd(u); }
 static inline double x87_m32_w(uint32_t u) { float f; memcpy(&f, &u, 4); double d = f; return __builtin_expect(d == d, 1) ? d : x87_m32_odd(u); }
 '''
 X87_TOKEN = re.compile(r'fpush\(c, |fpop\(c\);|ST\((\d)\)|fcom_set\(c, |fsw_read\(c\)|c->fsw\b|c->fcw = |c->fcw\b|c->ftag|c->top\b|a64_fx\(|@FS@')
@@ -2876,6 +2880,7 @@ class Whole:
         d = depth; out = []
         for ln in lines:
             for was, now in (('x87_fix(x87_mul(c->fcw, a_, b_), a_, b_)', 'x87_mul_w(fcw, a_, b_)'), ('x87_fix(x87_div(c->fcw, a_, b_), a_, b_)', 'x87_div_w(fcw, a_, b_)'), ('x87_m32(', 'x87_m32_w(')): ln = ln.replace(was, now)
+            ln = re.sub(r'double v = LDF\(M, (.*?)\); (?=fpush)', r'double v = x87_ldf_w(LD32(M, \1)); ', ln)
             r, at = '', 0
             for t in re.finditer(X87_TOKEN.pattern + r'|@TO(\d+)@', ln):
                 r += ln[at:t.start()]; at = t.end(); w = t[0]
