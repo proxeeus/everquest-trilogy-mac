@@ -21,5 +21,5 @@ for i in "${!scenes[@]}"; do
 done
 # shellcheck disable=SC2086
 [ -n "$times" ] && for a in "${scenes[@]}"; do for v in was now; do printf '%-10s' "${v/was/as it was}"; "$T/$v" $a 2>/dev/null | cut -d' ' -f2-; done; done
-clang -O2 -w -fno-objc-arc -arch arm64 -Idaisy/runtime -Itests/draw -DVERSION="\"$T/now.m\"" -o "$T/overflow" tests/draw/overflow.m -framework Metal -framework Foundation -framework IOSurface -framework CoreGraphics -framework CoreText && "$T/overflow" 2>/dev/null || bad=1
+for t in overflow blt; do clang -O2 -w -fno-objc-arc -arch arm64 -Idaisy/runtime -Itests/draw -DVERSION="\"$T/now.m\"" -o "$T/$t" tests/draw/$t.m -framework Metal -framework Foundation -framework IOSurface -framework CoreGraphics -framework CoreText && "$T/$t" 2>"$T/err" || { bad=1; grep -v '^d3d7: vertices' "$T/err" | head -5; }; done
 [ $bad = 0 ] && echo "draw: all the same" || { echo "draw: FAILED"; exit 1; }

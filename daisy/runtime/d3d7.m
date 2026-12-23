@@ -61,7 +61,8 @@ static keep g_pipes, g_depths, g_samplers;
    the GPU in its middle; only when all are full (RINGS * 32 MB in one frame) is it sent and waited for */
 #define RING (32u << 20)
 #define RINGS 8
-static id<MTLBuffer> g_rings[RINGS]; static int g_ring_n;
+static id<MTLBuffer> g_rings[2][RINGS]; static int g_ring_n;   /* two sets: the GPU may still read the last frame's */
+static int g_set; static id<MTLCommandBuffer> g_prev;          /* the set in use; the last frame, while the GPU may be at it */
 
 typedef struct { float x, y, z, rhw; uint32_t diffuse, specular; float u, v; } vtx;   /* the layout of FVF 0x1c4 */
 typedef struct { float size[2]; float afunc, aref; float fog[4]; float tfactor[4]; int32_t op[2][6]; int32_t coord[2], fogon, specon; float bias[2]; int32_t flat_, has[2], pad; } uni;
@@ -96,6 +97,12 @@ static NSString *const SRC = @"#include <metal_stdlib>\nusing namespace metal;\n
 "fragment float4 fc(constant float4 &c [[buffer(1)]]) { return c; }\n"
 "struct C { float4 p [[position]]; };\n"
 "vertex C vc(uint i [[vertex_id]], constant float &z [[buffer(0)]]) { C o; o.p = float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, z, 1.0); return o; }\n"
+"struct B { int2 at; uint row, bits, key, kb, klo, khi, fill, color; };\n"      /* a 2D copy: the source's own pixel values, nothing in between */
+"fragment float4 fb(C i [[stage_in]], const device uint *p [[buffer(0)]], constant B &b [[buffer(1)]]) {\n"
+"  int2 q = int2(i.p.xy) - b.at; uint n = uint(q.y) * b.row + uint(q.x), v = b.color; if (!b.fill) v = b.bits == 16 ? uint(((const device ushort *)p)[n]) : p[n];\n"
+"  if (b.key && (v & b.kb) >= b.klo && (v & b.kb) <= b.khi) discard_fragment();\n"
+"  if (b.bits == 16) return float4(float(v >> 11 & 31) / 31.0, float(v >> 5 & 63) / 63.0, float(v & 31) / 31.0, 1.0);\n"
+"  return float4(float(v >> 16 & 255), float(v >> 8 & 255), float(v & 255), float(v >> 24)) / 255.0; }\n"
 "fragment float4 fp(C i [[stage_in]], texture2d<float> t [[texture(0)]]) { return float4(t.read(uint2(i.p.xy)).rgb, 1.0); }\n";
 
 static int gpu(void) {
@@ -103,18 +110,31 @@ static int gpu(void) {
     g_mtl = MTLCreateSystemDefaultDevice(); if (!g_mtl) { fprintf(stderr, "d3d7: this Mac has no Metal device\n"); return 0; }
     g_q = [g_mtl newCommandQueue]; NSError *e = nil; g_lib = [g_mtl newLibraryWithSource:SRC options:nil error:&e];
     if (!g_lib) { fprintf(stderr, "d3d7: shaders did not build: %s\n", e.localizedDescription.UTF8String); return 0; }
-    g_ring = g_rings[0] = [g_mtl newBufferWithLength:RING options:MTLResourceStorageModeShared];
+    g_ring = g_rings[0][0] = [g_mtl newBufferWithLength:RING options:MTLResourceStorageModeShared];
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:1 height:1 mipmapped:NO];
     g_white = [g_mtl newTextureWithDescriptor:td]; uint32_t w = 0xFFFFFFFF; [g_white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&w bytesPerRow:4];
     return 1;
 }
 static void draw_held(void);
 static void end_pass(void) { if (g_enc) { draw_held(); [g_enc endEncoding]; [g_enc release]; g_enc = nil; g_enc_rt = g_enc_z = 0; } }
+static void wait_for(id<MTLCommandBuffer> *b) {
+    if (!*b) return;
+    [*b waitUntilCompleted]; if ((*b).status == MTLCommandBufferStatusError) ONCE("the GPU refused a frame: %s\n", (*b).error.localizedDescription.UTF8String);
+    [*b release]; *b = nil;
+}
+static void ring_start(int set) { g_set = set; g_ring_at = 0; g_ring_n = 0; g_ring = g_rings[set][0]; }
 void d3d7_finish(void) {
-    if (!g_cb) return;
-    end_pass(); [g_cb commit]; [g_cb waitUntilCompleted];
-    if (g_cb.status == MTLCommandBufferStatusError) ONCE("the GPU refused a frame: %s\n", g_cb.error.localizedDescription.UTF8String);
-    [g_cb release]; g_cb = nil; g_ring_at = 0; g_ring_n = 0; g_ring = g_rings[0];
+    if (g_cb) { end_pass(); [g_cb commit]; }
+    wait_for(&g_prev); if (g_cb) { wait_for(&g_cb); ring_start(g_set); }
+}
+/* The frame is complete: the GPU gets it, and the program goes on with the next one meanwhile. done runs when the GPU has
+   drawn it. One frame may be under way at a time: this waits for the one before. */
+void d3d7_submit(void (^done)(void)) {
+    if (!g_cb) { d3d7_finish(); done(); return; }
+    end_pass(); [g_cb addCompletedHandler:^(id<MTLCommandBuffer> b) { (void)b; done(); }]; [g_cb commit];
+    wait_for(&g_prev); g_prev = g_cb; g_cb = nil;
+    if (!g_rings[!g_set][0]) g_rings[!g_set][0] = [g_mtl newBufferWithLength:RING options:MTLResourceStorageModeShared];
+    if (g_rings[!g_set][0]) ring_start(!g_set); else wait_for(&g_prev), ring_start(g_set);
 }
 void d3d7_forget(ddsurf *s) {
     if (s->rt || s->depth) d3d7_finish();
@@ -123,7 +143,7 @@ void d3d7_forget(ddsurf *s) {
 /* room for n more bytes in one buffer (n <= RING), before a draw takes them */
 static void ring_room(uint32_t n) {
     if (((g_ring_at + 255) & ~255u) + n <= RING) return;
-    if (g_ring_n + 1 < RINGS && (g_rings[g_ring_n + 1] || (g_rings[g_ring_n + 1] = [g_mtl newBufferWithLength:RING options:MTLResourceStorageModeShared]))) { g_ring = g_rings[++g_ring_n]; g_ring_at = 0; return; }
+    if (g_ring_n + 1 < RINGS && (g_rings[g_set][g_ring_n + 1] || (g_rings[g_set][g_ring_n + 1] = [g_mtl newBufferWithLength:RING options:MTLResourceStorageModeShared]))) { g_ring = g_rings[g_set][++g_ring_n]; g_ring_at = 0; return; }
     d3d7_finish();
 }
 static uint32_t ring_take(uint32_t n) { uint32_t at = (g_ring_at + 255) & ~255u; if (at + n > RING) return ~0u; g_ring_at = at + n; return at; }
@@ -162,8 +182,8 @@ static id<MTLTexture> depth_of(ddsurf *z, int w, int h, int *fresh) {
     td.storageMode = MTLStorageModePrivate; td.usage = MTLTextureUsageRenderTarget;
     id<MTLTexture> t = [g_mtl newTextureWithDescriptor:td]; z->depth = t; z->depth_w = w; z->depth_h = h; *fresh = 1; return t;
 }
-static int begin(d3dev *d) {
-    ddsurf *s = d->rt; if (!s || !gpu()) return 0;
+static int begin_on(ddsurf *s) {
+    if (!s || !gpu()) return 0;
     if (g_enc && g_enc_rt == s && g_enc_z == s->zbuf) return 1;
     end_pass(); id<MTLTexture> t = target_of(s); if (!t) return 0;
     @autoreleasepool {
@@ -175,18 +195,19 @@ static int begin(d3dev *d) {
     }
     return g_enc != nil;
 }
+static int begin(d3dev *d) { return begin_on(d->rt); }
 static MTLBlendFactor blend(uint32_t b) {
     static const MTLBlendFactor f[] = {MTLBlendFactorOne, MTLBlendFactorZero, MTLBlendFactorOne, MTLBlendFactorSourceColor, MTLBlendFactorOneMinusSourceColor, MTLBlendFactorSourceAlpha,
         MTLBlendFactorOneMinusSourceAlpha, MTLBlendFactorDestinationAlpha, MTLBlendFactorOneMinusDestinationAlpha, MTLBlendFactorDestinationColor, MTLBlendFactorOneMinusDestinationColor, MTLBlendFactorSourceAlphaSaturated};
     return b < 12 ? f[b] : MTLBlendFactorOne;
 }
-/* kind 0: the program's drawing; 1: a clear */
+/* kind 0: the program's drawing; 1: a clear; 2: a 2D copy */
 static id<MTLRenderPipelineState> pipeline(int kind, MTLPixelFormat pf, int z, int on, uint32_t sb, uint32_t db, int color) {
     if (sb == 12) { sb = 5; db = 6; } else if (sb == 13) { sb = 6; db = 5; }   /* BOTHSRCALPHA, BOTHINVSRCALPHA */
-    uint64_t k = (uint64_t)pf << 32 | (uint64_t)(kind | z << 1 | on << 2 | color << 3) << 16 | (on ? sb << 8 | db : 0);
+    uint64_t k = (uint64_t)pf << 32 | (uint64_t)((kind == 1) | z << 1 | on << 2 | color << 3 | (kind == 2) << 4) << 16 | (on ? sb << 8 | db : 0);
     id<MTLRenderPipelineState> p = kept_get(&g_pipes, k); if (p) return p;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
-    pd.vertexFunction = [[g_lib newFunctionWithName:kind ? @"vc" : @"vs"] autorelease]; pd.fragmentFunction = [[g_lib newFunctionWithName:kind ? @"fc" : @"fs"] autorelease];
+    pd.vertexFunction = [[g_lib newFunctionWithName:kind ? @"vc" : @"vs"] autorelease]; pd.fragmentFunction = [[g_lib newFunctionWithName:kind == 2 ? @"fb" : kind ? @"fc" : @"fs"] autorelease];
     MTLRenderPipelineColorAttachmentDescriptor *c = pd.colorAttachments[0]; c.pixelFormat = pf; c.writeMask = color ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
     if (on) { c.blendingEnabled = YES; c.sourceRGBBlendFactor = c.sourceAlphaBlendFactor = blend(sb); c.destinationRGBBlendFactor = c.destinationAlphaBlendFactor = blend(db); }
     if (z) pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
@@ -214,6 +235,7 @@ static id<MTLTexture> texture_of(ddsurf *s) {
     if (!s || !s->px) return g_white;
     uint32_t u = uniq_of(s); if (s->pal) u = u * 31 + s->pal->bgra[1] + s->pal->bgra[255];
     if (s->tex && s->tex_uniq == u) return (id<MTLTexture>)s->tex;
+    if (s->gpu_mem) wait_for(&g_prev);   /* its pixels are read here: the last frame has to be in them */
     int n = 0; for (ddsurf *m = s; m && m->px; m = m->mip) n++;
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:(NSUInteger)s->w height:(NSUInteger)s->h mipmapped:NO];
     td.mipmapLevelCount = (NSUInteger)n; td.storageMode = MTLStorageModeShared;
@@ -343,6 +365,31 @@ static uint32_t draw(d3dev *d, uint32_t prim, uint32_t fvf, const uint8_t *v, ui
         d->rt->uniq++;
     }
     return D3D_OK;
+}
+
+/* DirectDraw's copy or fill onto a surface the GPU is drawing on, done by the GPU in its turn: the client copies the parts of its
+   interface over each finished 3D picture, and waiting for that picture first cost up to 15% of a frame. Same size only, both
+   with the same pixels; x, y: where on d, sx, sy: where on s (0 for a fill with color). 0: the processor has to do it. */
+int d3d7_blt(ddsurf *d, int x, int y, int w, int h, ddsurf *s, int sx, int sy, int key, uint32_t klo, uint32_t khi, uint32_t color) {
+    if (!(g_cb || g_prev) || !d->gpu_mem || !d->px || (d->bpp != 16 && d->bpp != 32)) return 0;
+    if (d->bpp == 16 ? d->rmask != 0xF800 || d->gmask != 0x7E0 || d->bmask != 0x1F : d->rmask != 0xFF0000 || d->gmask != 0xFF00 || d->bmask != 0xFF) return 0;
+    if (s && (s->gpu_mem || !s->px || s->bpp != d->bpp || s->rmask != d->rmask || s->gmask != d->gmask || s->bmask != d->bmask)) return 0;
+    int l = 0, t = 0, r = w, b = h;            /* what lies outside either surface is left out */
+    if (x < 0) l = -x; if (y < 0) t = -y; if (s && sx + l < 0) l = -sx; if (s && sy + t < 0) t = -sy;
+    if (r > d->w - x) r = d->w - x; if (b > d->h - y) b = d->h - y; if (s && r > s->w - sx) r = s->w - sx; if (s && b > s->h - sy) b = s->h - sy;
+    if (r <= l || b <= t) return 1;
+    x += l; y += t; sx += l; sy += t; w = r - l; h = b - t; uint32_t bp = (uint32_t)d->bpp / 8, row = (uint32_t)w * bp + 3 & ~3u, len = s ? row * (uint32_t)h : 4; if (len > RING) return 0;
+    @autoreleasepool {
+        ring_room(len + 256); if (!begin_on(d)) return 0; draw_held(); uint32_t at = ring_take(len); if (at == ~0u) return 0;
+        id<MTLRenderPipelineState> ps = pipeline(2, ((id<MTLTexture>)d->rt).pixelFormat, d->zbuf != 0, 0, 0, 0, 1); if (!ps) return 0;
+        if (s) for (int i = 0; i < h; i++) memcpy((uint8_t *)g_ring.contents + at + (size_t)i * row, s->px + (sy + i) * s->pitch + sx * (int)bp, (size_t)w * bp);
+        uint32_t kb = s && s->bpp == 32 ? s->rmask | s->gmask | s->bmask | s->amask : ~0u;
+        struct { int32_t at[2]; uint32_t row, bits, key, kb, klo, khi, fill, color; } u = {{x, y}, row / bp, (uint32_t)d->bpp, key != 0, kb, klo & kb, khi & kb, !s, color}; float z = 0;
+        [g_enc setRenderPipelineState:ps]; if (d->zbuf) [g_enc setDepthStencilState:depth_state(8, 0)]; [g_enc setCullMode:MTLCullModeNone]; [g_enc setTriangleFillMode:MTLTriangleFillModeFill];
+        [g_enc setScissorRect:(MTLScissorRect){(NSUInteger)x, (NSUInteger)y, (NSUInteger)w, (NSUInteger)h}]; [g_enc setVertexBytes:&z length:4 atIndex:0];
+        [g_enc setFragmentBuffer:g_ring offset:at atIndex:0]; [g_enc setFragmentBytes:&u length:sizeof u atIndex:1]; [g_enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    }
+    return 1;
 }
 
 /* ---------------- IDirect3D7 ---------------- */

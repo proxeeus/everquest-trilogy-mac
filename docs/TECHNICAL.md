@@ -143,6 +143,15 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     the list is drawn as before. From reading the client: the fault is reproduced offscreen (`tests/draw/overflow.m`), not in
     the game; the log says "more see-through polygons in a scene" when a scene fills the list.
 
+28. The interface no longer waits for the 3D picture (`d3d7.m`, `ddraw.m`). The client copies the parts of its interface over
+    each finished 3D picture with DirectDraw (t3dOverlayApply 100493bf), and blacks out areas the same way (t3dClearRenderToBlack).
+    The processor did that, so it waited for the GPU in every frame: 2 to 15% of the main thread, and again at the flip.
+    Fills and copies of the same size are now drawn by the GPU in their turn (`d3d7_blt`), colour key and all, and a
+    full-screen flip hands the frame over and goes on with the next (`d3d7_submit`), with one frame under way at most. The
+    picture goes up when the GPU has drawn it, as before. Whatever reads or writes a target's pixels with the processor
+    (screenshots) still waits for everything first; the login screens, which have no 3D, are drawn as they were.
+    `tests/draw/blt.m`: random copies and fills on 16 and 32 bit pictures, same pixels as the processor's.
+
 ## Known gaps and tracing
 What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the
 newest run is kept, so after a crash read it (or copy it) before starting the client again. A quit with exit code 73
