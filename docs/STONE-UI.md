@@ -1,8 +1,8 @@
 # The stone interface at every resolution: analysis
 
-The recommended way below is built (23 December 2026; item 30 in [TECHNICAL.md](TECHNICAL.md)), and works in the world. The
-copies are now collected first and enlarged once; that part is tested offscreen only. "Now" means before it. Addresses are those of the original modules, file names those in `daisy/runtime/`. The findings
-come from reading the client's code and from its old screenshots.
+The recommended way below is built (23 December 2026; item 30 in [TECHNICAL.md](TECHNICAL.md)) and works in the world. The
+copies are collected first and enlarged once. "Now" means before it. Addresses are those of the original modules, file names
+those in `daisy/runtime/`. The findings come from reading the client's code and from its old screenshots.
 
 ## Why it is small
 The stone interface is a 640x480 page, a set of pictures with fixed positions. At a larger size the client can only do two
