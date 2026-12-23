@@ -60,7 +60,7 @@ and 3024x1890 are the sharpest, as each game pixel is a whole number of screen p
 In 2001 the two largest sizes were for game staff only; here every character has them.
 
 The stone frame and the pages outside the world are 640x480 pictures, shown as large as the height allows at every size, with
-black at the sides. The 3D view inside the stone frame has the full sharpness of the size chosen. Leave SCREENS SAME on in
+black at the sides. They are equally sharp at every size; the size chosen sets how sharp the 3D view inside the stone frame is. Leave SCREENS SAME on in
 Options: off, the client changes to 640x480 for the stone frame and the 3D view is coarse. Press **F10** in the world for the
 view without the stone frame, which uses the whole size.
 

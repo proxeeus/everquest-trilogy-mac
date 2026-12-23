@@ -103,13 +103,15 @@ static int setpos(w64win *w, void *after, int x, int y, int cx, int cy, uint32_t
 /* Where the mode's picture is in its window now: as large as fits, in the middle (the layer's ResizeAspect shows it so).
    On the main thread. */
 static NSScreen *mode_screen(void) { NSScreen *s = g_modewin->win.screen; return s ? s : NSScreen.mainScreen; }
+static int g_modepw, g_modeph;   /* the picture's size in pixels of the screen */
+void w64_mode_pixels(int *w, int *h) { *w = g_modepw; *h = g_modeph; }
 static void mode_place(void) {
     if (!g_modew || !alive(g_modewin) || !g_modewin->win) return; NSWindow *n = g_modewin->win; NSView *v = n.contentView;
     NSRect c = [n convertRectToScreen:v.bounds]; double top = 0; if (n.styleMask == NSWindowStyleMaskBorderless) { if (@available(macOS 12, *)) top = mode_screen().safeAreaInsets.top; }
     double h = c.size.height - top, k = MIN(c.size.width / g_modew, h / g_modeh); if (k <= 0) return;
     g_modek = k; g_modex = c.origin.x + (c.size.width - g_modew * k) / 2; g_modey = w64_screen().height - c.origin.y - c.size.height + top + (h - g_modeh * k) / 2;
     /* whole pixels of the screen to a pixel of the game stay sharp; between two whole numbers they are blended */
-    double px = k * mode_screen().backingScaleFactor; int sharp = px >= 3 || (px > .99 && px - (int)(px + .01) < .02);
+    double px = k * mode_screen().backingScaleFactor; g_modepw = (int)(g_modew * px + .5); g_modeph = (int)(g_modeh * px + .5); int sharp = px >= 3 || (px > .99 && px - (int)(px + .01) < .02);
     [CATransaction begin]; [CATransaction setDisableActions:YES];
     for (CALayer *l in v.layer.sublayers) { l.frame = NSMakeRect((c.size.width - g_modew * k) / 2, (h - g_modeh * k) / 2, g_modew * k, g_modeh * k); l.autoresizingMask = 0; l.magnificationFilter = sharp ? kCAFilterNearest : kCAFilterLinear; }
     [CATransaction commit]; [n invalidateCursorRectsForView:v];

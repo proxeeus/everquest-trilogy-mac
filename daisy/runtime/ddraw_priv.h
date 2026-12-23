@@ -47,10 +47,16 @@ static inline uint32_t ifc(ddobj *o, uint32_t vt, int slot) {
 }
 
 /* EverQuest's stone page (runtime/eqclient.c): 640x480 pixels in the middle of a larger screen, shown as large as fits. A place
-   p on the back buffer s is shown at p * k + x, p * k + y. 0: no page, everything is where the program puts it */
-typedef struct { double k, x, y; } ddpage;
+   p on the back buffer s is shown at p * k + x, p * k + y. 0: no page, everything is where the program puts it. The page
+   starts at px, py on the back buffer. Its 2D parts are kept in a picture of their own (d3d7.m) */
+typedef struct { double k, x, y; int px, py; } ddpage;
+#define PAGE_W 640
+#define PAGE_H 480
 int pe2_eq_page(int w, int h, double *k, double *x, double *y);
-static inline int page_of(const ddsurf *s, ddpage *g) { return (s->caps & 0x4) && pe2_eq_page(s->w, s->h, &g->k, &g->x, &g->y); }
+static inline int page_of(const ddsurf *s, ddpage *g) {
+    if (!(s->caps & 0x4) || !pe2_eq_page(s->w, s->h, &g->k, &g->x, &g->y)) return 0;
+    g->px = (int)lround(((s->w - PAGE_W * g->k) / 2 - g->x) / g->k); g->py = (int)lround(((s->h - PAGE_H * g->k) / 2 - g->y) / g->k); return 1;
+}
 /* the first pixel of the screen whose middle is at or after an edge, as the GPU fills triangles. Each edge by itself, so
    neighbours still meet */
 static inline int page_edge(double k, double o, int v) { return (int)ceil(v * k + o - .5); }
@@ -66,4 +72,5 @@ void     d3d7_finish(void);                           /* wait for all drawing: b
 int      d3d7_copy(ddsurf *s, IOSurfaceRef to, void **tex);   /* have the GPU draw a target into a picture for the screen, as the last thing in a frame; 0: it cannot */
 void     d3d7_submit(void (^done)(void));            /* the frame is complete: hand it to the GPU without waiting; done: when it is drawn */
 int      d3d7_blt(ddsurf *d, int x, int y, int w, int h, ddsurf *s, int sx, int sy, int key, uint32_t klo, uint32_t khi, uint32_t color);   /* a 2D copy or fill (s = 0) in the GPU's turn; 0: finish, and do it here */
+void     d3d7_page_down(ddsurf *s, int move);         /* the page's 2D parts onto the back buffer itself, for whoever uses its pixels; move: and off the page */
 void     d3d7_forget(ddsurf *s);                      /* a surface's pixels are going away */

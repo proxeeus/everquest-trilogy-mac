@@ -188,7 +188,12 @@ static void put_up(dddev *d, IOSurfaceRef o) { on_layer(d->ly, o); d->last_show 
 static int show_gpu(dddev *d, ddsurf *s) {
     if (!d || !(d->coop & 0x11)) return 0;
     pthread_mutex_lock(&d->mu); attach_layer(d); int ok = 0;
-    if (d->ly) { IOSurfaceRef o = ring_next(d, s->w, s->h); ok = o && d3d7_copy(s, o, &d->ringtex[d->rcur]);
+    int w = s->w, h = s->h;
+#ifdef PE2_GUI32
+    /* the stone page goes straight to the pixels of the window, whatever the resolution: enlarged twice it would be soft */
+    ddpage g; int pw, ph; void w64_mode_pixels(int *w, int *h); if (page_of(s, &g)) { w64_mode_pixels(&pw, &ph); if (pw > w && ph > h) { w = pw; h = ph; } }
+#endif
+    if (d->ly) { IOSurfaceRef o = ring_next(d, w, h); ok = o && d3d7_copy(s, o, &d->ringtex[d->rcur]);
         if (ok) { CALayer *ly = d->ly; CFRetain(o); d->last_show = mach_absolute_time(); d->dirty = 0; d3d7_submit(^{ on_layer(ly, o); CFRelease(o); }); } else d3d7_finish(); }
     pthread_mutex_unlock(&d->mu); return ok;
 }
@@ -507,6 +512,7 @@ NATIVE(ddsimpl, Blt, 6) {
     d->uniq++;
     if (!rect_of(d, a[1], &dr)) return DD_OK;
     if (d->gpu_mem && blt_gpu(d, dr, a[2] ? S(a[2]) : 0, a[3], fl, fx)) return DD_OK;
+    d3d7_page_down(d, 1); if (a[2]) d3d7_page_down(S(a[2]), 0);
     if (d->gpu_mem || (a[2] && S(a[2])->gpu_mem)) d3d7_finish();   /* a texture is copied when drawn with: nothing to wait for */
     ddpage g; if (page_of(d, &g)) dr = (rc){page_edge(g.k, g.x, dr.l), page_edge(g.k, g.y, dr.t), page_edge(g.k, g.x, dr.r), page_edge(g.k, g.y, dr.b)};
     if (fl & 0x400) {                                   /* DDBLT_COLORFILL */
@@ -572,7 +578,7 @@ NATIVE(ddsimpl, Flip, 3) {
        back buffer to the screen, and the back buffer keeps its picture. EverQuest's login (caps 0xA18) draws each
        screen once and flips on; with swapped buffers it flickered between that screen and an empty one */
     if (f->caps & 0x800) { d3d7_finish(); memcpy(f->chain[0]->px, f->chain[1]->px, (size_t)(f->pitch * f->h)); show(f->dd); if (!(a[2] & 8)) tick60(); return DD_OK; }
-    int shown = show_gpu(f->dd, f->chain[1]); if (!shown) d3d7_finish();
+    int shown = show_gpu(f->dd, f->chain[1]); if (!shown) { d3d7_page_down(f->chain[1], 0); d3d7_finish(); }
     ddsurf *c0 = f->chain[0]; uint8_t *front = c0->px, *fbase = c0->px_base; void *frt = c0->rt;
     for (int i = 0; i < f->chain_n - 1; i++) { ddsurf *x = f->chain[i], *y = f->chain[i + 1]; x->px = y->px; x->px_base = y->px_base; x->rt = y->rt; }
     ddsurf *cn = f->chain[f->chain_n - 1]; cn->px = front; cn->px_base = fbase; cn->rt = frt;
@@ -598,7 +604,7 @@ NATIVE(ddsimpl, GetColorKey, 3) {
    ReleaseDC. Where the window layer has no real drawing (the classic game runtime) the text is simply not drawn. */
 NATIVE(ddsimpl, GetDC, 2) {
     ddsurf *s = S(a[0]); if (!s->px || !a[1]) return DDERR_INVALIDPARAMS;
-    if (s->gpu_mem) d3d7_finish(); if (s->dc) { PUTOBJ(a[1], s->dc); return DD_OK; }
+    d3d7_page_down(s, 0); if (s->gpu_mem) d3d7_finish(); if (s->dc) { PUTOBJ(a[1], s->dc); return DD_OK; }
     static pe2_fn cdc, dib, sel; if (!cdc) { cdc = pe2_native_fn("gdi32.dll", "CreateCompatibleDC"); dib = pe2_native_fn("gdi32.dll", "CreateDIBSection"); sel = pe2_native_fn("gdi32.dll", "SelectObject"); }
     if (!cdc || !dib || !sel) return DDERR_CANTCREATEDC;
     uint32_t z = 0; uint32_t dc = (uint32_t)cdc(&z); if (!dc) return DDERR_CANTCREATEDC;
@@ -639,7 +645,7 @@ NATIVE(ddsimpl, Initialize, 3) { return DD_OK; }
 NATIVE(ddsimpl, IsLost, 1) { return DD_OK; }
 NATIVE(ddsimpl, Lock, 5) {
     ddsurf *s = S(a[0]); uint8_t *ds = P(a[2]); if (!ds || !s->px) return DDERR_INVALIDPARAMS;
-    if (s->gpu_mem) d3d7_finish();
+    d3d7_page_down(s, 0); if (s->gpu_mem) d3d7_finish();
     if (ops()) fprintf(stderr, "ddraw: Lock %p%s flags %#x\n", s, s->primary ? " (primary)" : "", a[3]);
     fill_desc(s, ds, VER(a[0]) >= 3); ((uint32_t *)ds)[1] |= 0x800;   /* LPSURFACE */
     rc r; uint8_t *p = s->px;

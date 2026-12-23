@@ -1,7 +1,7 @@
 # The stone interface at every resolution: analysis
 
-The recommended way below is built (23 December 2026; item 30 in [TECHNICAL.md](TECHNICAL.md)), and tested offscreen, not yet in the
-world. "Now" means before it. Addresses are those of the original modules, file names those in `daisy/runtime/`. The findings
+The recommended way below is built (23 December 2026; item 30 in [TECHNICAL.md](TECHNICAL.md)), and works in the world. The
+copies are now collected first and enlarged once; that part is tested offscreen only. "Now" means before it. Addresses are those of the original modules, file names those in `daisy/runtime/`. The findings
 come from reading the client's code and from its old screenshots.
 
 ## Why it is small
@@ -39,7 +39,7 @@ The page is 4:3 and the screen is not, hence the black sides. Filling them would
 - Only the screenshot key locks the back buffer (t3dScreenCapture). It would save the picture as seen.
 
 ## Recommended: scale the page in our own drawing layer
-Keep the client as it is with SCREENS SAME on. While `0x6b6504` is not 0, everything drawn on the back buffer goes through
+Keep the client as it is with SCREENS SAME on. While `0x6b6504` is not 0, everything it draws is shown at
 
     screen = (page position - page corner) * k + (screen size - 640x480 * k) / 2      k = min(width / 640, height / 480)
 
@@ -48,11 +48,15 @@ Keep the client as it is with SCREENS SAME on. While `0x6b6504` is not 0, everyt
 | eqclient.c | One function that gives k and the two corners, or "no page". `pe2_eq_mouse` divides by k |
 | d3d7.m, shader `vs` | The formula on x and y, without the half pixel Direct3D 7 adds: the view's edges are whole numbers and have to meet the frame. The 3D view gets its real pixels: up to 15 times as many |
 | d3d7.m, `scissor_of` | The same for the clip rectangle and for Clear |
-| d3d7.m, `d3d7_blt` and shader `fb` | Copies may be enlarged. Each edge is rounded by itself, so neighbours meet without a gap |
-| ddraw.m, `Blt` | Same formula, and no way round the GPU while a page is up, or the two would filter differently |
+| d3d7.m, `d3d7_blt` | Copies go into a 640x480 picture of the page, one for each buffer of the flip chain. 3D drawn over a part of it empties that part |
+| d3d7.m, `d3d7_copy` | The flip draws the 3D view and then the page over it, enlarged once, at the pixels of the window and not of the size chosen |
+| ddraw.m, `Lock`, `GetDC`, `Blt` | Who reads the back buffer gets the page on it too |
 
 No constant of the client changes, no mode changes at F10, and the saved layouts of the full-screen view are not touched. With
 no page up nothing differs from before.
+
+**Not each copy by itself.** That was built first. The client draws much of its text again over itself without clearing; each time
+the half see-through edges got more solid, up to 1.5 times the weight at 1280x800. The window then enlarged it all again.
 
 **Filter.** None of the four scales is a whole number, so plain enlarging makes letters uneven: at 1280x800 a third of the
 game's pixels would be 1 wide and the rest 2. Blending everything is soft. Best is both: whole enlargement, blended only

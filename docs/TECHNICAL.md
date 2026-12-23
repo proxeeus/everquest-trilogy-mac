@@ -160,14 +160,19 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     test program jumps take 0.54 s instead of 0.69 (60 million), Windows calls about 3% longer. Six threads jumping at
     once, with callbacks and longjmp: same results as before. Not yet measured in the game.
 30. The stone interface at every size (`eqclient.c` `pe2_eq_page`, `d3d7.m`, `ddraw.m`). It is a page of 640x480 pixels that the client
-    puts in the middle of a larger size (SCREENS SAME on), so it was a quarter of the height at 3024x1890. While
-    `0x6b6504` says such a page is up, all drawing on the back buffer is enlarged about the middle, as much as fits: vertices
-    in the vertex shader, clip rectangles and clears, and the 2D copies (shader `fg`). The 3D view in the page is drawn at the
-    screen's own pixels (1575x1260 instead of 400x320), and the pointer is brought back to page positions. The scale is seldom
-    whole: a 2D pixel keeps hard edges and is mixed with its neighbour only where a screen pixel lies over both, without the
-    see-through colour. The half pixel Direct3D 7 adds is left out there, or a gap opens at the view's top and left. `tests/draw/page.m`:
-    at four sizes and two depths no gap, nothing beside the page, and 3D the same as triangles made that much larger; it fails with
-    the half pixel put back or the see-through colour mixed in. Not yet tried in the world. Why this way: [STONE-UI.md](STONE-UI.md).
+    puts in the middle of a larger size (SCREENS SAME on), so it was a quarter of the height at 3024x1890. While `0x6b6504` says
+    such a page is up, the client's 2D copies go into a picture of the page (`g_pages`, one for each buffer of the flip chain,
+    since the client takes its pointer away where it was two pictures ago). The flip enlarges it once, as much as fits, straight
+    to the window's own pixels (`w64_mode_pixels`), whatever size is chosen. The 3D view in it is drawn on the back buffer at the
+    size's own pixels (vertices, clip rectangles and clears are enlarged about the middle) and shows where the page is empty; what
+    3D is drawn over leaves the page (`page_under`). The scale is seldom whole: a 2D pixel keeps hard edges and is mixed with its
+    neighbour only where a screen pixel lies over both (shader `fg`). The half pixel Direct3D 7 adds is left out for 3D there, or a
+    gap opens at the view's top and left. At first each copy was enlarged by itself: the client draws text again and again over
+    itself, the soft edges added up, and letters got too heavy (seen in the world at 1280x800, where the window then enlarged them
+    a second time). `tests/draw/page.m` looks at the picture for the screen, at four sizes and two depths: no gap, text drawn 60
+    times the same as once and of the right weight, one pointer, 3D and 2D in order; it fails with one page for both buffers, the
+    see-through colour drawn, or 3D that does not empty the page. A whole page costs 0.4 ms of the processor a frame. Why this way:
+    [STONE-UI.md](STONE-UI.md).
 
 ## Known gaps and tracing
 What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the
