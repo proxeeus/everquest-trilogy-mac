@@ -153,6 +153,12 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     (screenshots) still waits for everything first; the login screens, which have no 3D, are drawn as they were.
     `tests/draw/blt.m`: random copies and fills on 16 and 32 bit pictures, same pixels as the processor's. In the Temple of
     Veeshan the waits went from 8 to 13% of the main thread to under 1%. `scripts/measure.py` now shows frames a second too.
+29. Jumps between blocks (`runtime/arm64/glue.c`, `a64_go`). Returns, calls through pointers and calls of Windows functions
+    all pass here; with the thread variables it cost 10 to 13% of the main thread in a crowd. The compiler had put the
+    handling of Windows calls inside it, so every jump saved all registers and looked up three thread variables, and then
+    searched a large hash table. It now tries a small table of recent targets first and leaves the rest to `go_far`. In a
+    test program jumps take 0.54 s instead of 0.69 (60 million), Windows calls about 3% longer. Six threads jumping at
+    once, with callbacks and longjmp: same results as before. Not yet measured in the game.
 
 ## Known gaps and tracing
 What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the
