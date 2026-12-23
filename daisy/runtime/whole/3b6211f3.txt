@@ -1,0 +1,65 @@
+# eqgfx_dx7.dll (the 3D engine): the functions that take most of the main thread with many characters in view, lifted whole
+# (pe2mac/lift_a64.py, class Whole). From profiles in Kael and the Temple of Veeshan, December 2026. All of them only
+# compute on the engine's own data, on the thread that draws. tests/whole/run.sh compares each with its block version.
+# address   inline: written in place where another function here calls it; ptr=pointer:function: where its calls through that pointer go
+
+# characters: light, hidden faces, vertices to the camera, projection and fog, colours
+10039401 ptr=100fc77c:1004efda
+10038771 inline
+1003c99d
+100383ec
+1003e738
+1003e858
+10050e01 ptr=100fc77c:1004efda
+1003a79c ptr=100fc77c:1004efda
+10039be2 ptr=100fc77c:1004efda
+10038d6b
+1003f610
+1003d118
+1003cdf0
+1003b59c
+# characters: skeletons and their animation
+10031ddb
+10011d4c
+1001d251
+100123be inline
+10012336 inline
+10012398 inline
+1004f9a2 inline
+100500a4
+1004ff92
+1004fd59
+# particles, and polygons queued one at a time
+100477b9
+100309c6
+1002f0eb
+10030daa inline
+10041c42
+10041ee1
+100427bb
+10040693 ptr=100fc77c:1004efda
+# what stops characters: spheres against polygons
+10003ca3
+1000405b ptr=100fc77c:1004efda
+100043fd
+10003484 ptr=100fc77c:1004efda
+1000312f
+10002f16 ptr=100fc77c:1004efda
+1000306a
+100046ed
+10007118
+10005a77
+1000482e ptr=100fc77c:1004efda
+10001eee
+10001a67 ptr=100fc77c:1004efda
+10004bf1
+10035058
+# small ones the rest call: roots, float to integer, sine tables
+1004efda inline
+1004ec36 inline
+1004ec8d inline
+1004ef68 inline
+1004ee37 inline
+1004eefa inline
+1004ee87 inline
+1004ecf9

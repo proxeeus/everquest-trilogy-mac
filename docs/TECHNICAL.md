@@ -123,6 +123,19 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     buffer is followed by another without waiting, and pipelines, depth states and samplers are looked up in short lists.
     `tests/draw/run.sh` draws made-up crowds with the version before and this one: every pixel is the same.
 
+26. Speed with many characters in view, part 2: the engine's busiest functions (`pe2mac/lift_a64.py`, class Whole;
+    `runtime/whole/3b6211f3.txt`). Translated code is one C function for each basic block, with registers, flags and the x87
+    stack in memory between them. In a crowd over 70% of the main thread is the engine's own arithmetic: light, hidden faces
+    and vertices of characters, their skeletons, particles, the queue of single polygons, and collision. The 55 functions
+    listed are now translated whole: the same instructions with the same rounding, but registers, flags and x87 values are C
+    variables, loops are loops, and small callees are written in place. The block versions stay, so every address is still a
+    valid target. Memory accesses in them are plain ones, without the ordering against other threads the rest has, so only
+    functions that compute on the drawing thread's data may be listed. `DAISY_A64_WHOLE=0 scripts/build.sh` builds without.
+    `tests/whole/run.sh` runs both versions on the same made-up memory and compares registers, flags, x87 and every page
+    touched: 19092 cases, none different; 80% of the places in the listed code are reached (it names the functions with
+    gaps, 10001eee, 1003b59c and 10004bf1 the largest). On a character's mesh of 500 vertices: light 162 to 25 us, hidden
+    faces 42 to 7 us, vertices 19 to 4.5 us.
+
 ## Known gaps and tracing
 What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the
 newest run is kept, so after a crash read it (or copy it) before starting the client again. A quit with exit code 73

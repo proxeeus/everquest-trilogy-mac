@@ -171,6 +171,8 @@ class Lifter:
         # push/pop/call/ret); none is the weak arm64 order of before (single-threaded programs, measuring the cost)
         self.order = os.environ.get('DAISY_A64_ORDER', 'tso')
         self.imm_table, self.imm_done = read_imm(rw.pe), set()
+        self.whole = read_whole(rw.pe) if bits == 32 else {}   # functions to lift whole (class Whole)
+        self.region = None               # the Whole being written
         if self.order not in ORDER_POLICIES:
             raise SystemExit(f'DAISY_A64_ORDER={self.order}: one of {", ".join(ORDER_POLICIES)}')
         self.unaligned = os.environ.get('DAISY_A64_UNALIGNED', '1') != '0'
@@ -342,6 +344,7 @@ class Lifter:
     POLL = 'if (__builtin_expect(__atomic_load_n(c->poll, __ATOMIC_RELAXED), 0))'
 
     def goto(self, rva):
+        if self.region: return self.region.goto(rva)
         if rva == self.top:
             # a branch back to the start of this block (a loop that is one block): the registers and flags stay in
             # locals; going round through cpu_t stored and reloaded all of them on every iteration
@@ -1671,12 +1674,17 @@ class Lifter:
         def decls(names): return ''.join(f'__attribute__((visibility("hidden"))) void {n}(cpu_t *c);\n' for n in sorted(names))
         named = re.compile(r'\b' + re.escape(prefix) + r'_B[0-9a-f]+\b')
         files = []
+        jump, whole = self.lift_whole()
         for k in range(0, len(order), shard_blocks):
             path = os.path.join(outdir, f'{prefix}_{k // shard_blocks:03d}.c')
             files.append(path)
-            body = ''.join(self.block(r) for r in order[k:k + shard_blocks])
+            body = ''.join(jump.get(r) or self.block(r) for r in order[k:k + shard_blocks])
             with open(path, 'w') as f:
                 f.write(gen + f'#include "{prefix}.h"\n' + decls(set(named.findall(body))) + sect + body)
+        if whole:
+            path = os.path.join(outdir, f'{prefix}_whole.c'); files.append(path)
+            with open(path, 'w') as f:
+                f.write(gen + f'#include "{prefix}.h"\n' + WHOLE_HELPERS + decls(set(named.findall(whole))) + whole)
         # the block map: every block start, sorted by guest address
         with open(os.path.join(outdir, f'{prefix}_map.c'), 'w') as f:
             if self.bits == 32:
@@ -2757,6 +2765,199 @@ _arith()
 
 
 
+class NotWhole(Exception):
+    """why a function cannot be lifted whole: its blocks stay as they are"""
+
+
+WHOLE_HELPERS = r'''
+#ifndef A64_AT      /* tests/whole counts the blocks it reaches */
+#define A64_AT(a) (void)0
+#endif
+/* fcom and fnstsw with the status word in a local (x86cpu.h fcom_set, fsw_read) */
+static inline uint16_t fcom_word(uint16_t fsw, double a, double b) { return (uint16_t)((fsw & ~0x4700u) | (isnan(a) || isnan(b) ? 0x4500 : a < b ? 0x0100 : a == b ? 0x4000 : 0)); }
+static inline uint16_t fsw_word(uint16_t fsw, uint32_t top) { return (uint16_t)((fsw & 0xc7ffu) | (top & 7) << 11); }
+/* x87_fix(x87_mul(..)), x87_fix(x87_div(..)) and x87_m32 (x86cpu.h) with one comparison where nothing special happened: a
+   result of ordinary size is neither a NaN nor denormal, and a float that widens to a number was no NaN */
+static __attribute__((noinline, cold)) double x87_mul_odd(uint16_t fcw, double a, double b) { return x87_fix(x87_mul(fcw, a, b), a, b); }
+static __attribute__((noinline, cold)) double x87_div_odd(uint16_t fcw, double a, double b) { return x87_fix(x87_div(fcw, a, b), a, b); }
+static __attribute__((noinline, cold)) double x87_m32_odd(uint32_t u) { return x87_m32(u); }
+static inline double x87_mul_w(uint16_t fcw, double a, double b) { double r = a * b; if (__builtin_expect(fabs(r) >= 0x1p-1022, 1)) return r; return r == 0 ? r : x87_mul_odd(fcw, a, b); }
+static inline double x87_div_w(uint16_t fcw, double a, double b) { double r = a / b; if (__builtin_expect(fabs(r) >= 0x1p-1022, 1)) return r; return r == 0 ? r : x87_div_odd(fcw, a, b); }
+static inline double x87_m32_w(uint32_t u) { float f; memcpy(&f, &u, 4); double d = f; return __builtin_expect(d == d, 1) ? d : x87_m32_odd(u); }
+'''
+X87_TOKEN = re.compile(r'fpush\(c, |fpop\(c\);|ST\((\d)\)|fcom_set\(c, |fsw_read\(c\)|c->fsw\b|c->fcw = |c->fcw\b|c->ftag|c->top\b|a64_fx\(|@FS@')
+
+
+class Whole:
+    """One function of the program as one C function, for the few that take most of a program's time (runtime/whole).
+
+    A block at a time, every register, flag and x87 value goes through cpu_t between blocks: a loop of three blocks stores
+    and loads all of it three times round, and the x87 stack is an array with a moving top. Here they are locals for the
+    whole function. The instructions are the same handlers' C (insn), so what each computes does not change; only this
+    does:
+      * a branch inside the function is a goto. A loop still looks at c->poll: asked to stop, it leaves through a64_go,
+        which parks, and goes on in the ordinary blocks.
+      * x87: compiled code has the same stack depth each time it reaches an address, so ST(i) is a named local. The depth is
+        worked out from the pushes and pops along each edge; if two edges disagree the function is left as blocks. What a
+        callee leaves on the stack is not known, and need not be: the code after a call starts from the real top.
+      * loads and stores are plain (DAISY_A64_ORDER none) inside the function. What a lock or an ordinary block does
+        before and after it still orders it against other threads; so only functions that do not themselves talk to
+        another thread may be listed.
+      * a call to a function marked "inline" is written in place: the return address is still pushed, and the return
+        compares it before it takes the short way. ptr=<pointer>:<address> says where calls through that pointer (or
+        through a register) usually go: the same, behind a comparison.
+    Every block of the function that something else can reach (its start, the places calls return to) jumps in here. The
+    rest keep their block versions, so any address stays a valid target."""
+    def __init__(self, lf, entry):
+        self.lf, self.entry = lf, entry; self.pe, self.ins = lf.pe, lf.rw.insns
+        self.name = f'{lf.prefix}_W{entry + lf.pe.base:08x}'
+        self.path, self.cur = (), entry
+        self.text, self.edges, self.after = {}, {}, set()     # per (path, block): its C; its (next, x87 depth); return sites
+
+    def label(self, k): return f'L{k[1] + self.pe.base:08x}' + ''.join(f'_{r + self.pe.base:x}' for r in k[0])
+    def to(self, k):
+        self.edges[self.at].append(k); self.todo.append(k); return f'@TO{len(self.edges[self.at]) - 1}@ goto {self.label(k)};'
+    def leave(self, how): return [self.lf.SYNC, f'MUSTTAIL return {how}(c);']
+    def goto(self, rva):
+        lf = self.lf
+        if rva not in lf.blocks: return [f'c->eip = {lf.gaddr(rva)};'] + self.leave('a64_go')
+        if not self.inside(rva): return self.leave(lf.B(rva))
+        sp = [f'{lf.POLL} {{ c->eip = {lf.gaddr(rva)};'] + self.leave('a64_go') + ['}'] if lf.safepoints and rva <= self.cur else []
+        return sp + [self.to((self.path, rva))]
+    def inside(self, rva):
+        """a jump from one function to another's start is a call without a return: it leaves"""
+        return rva == (self.fn or self.entry) or rva not in self.lf.rw.entries or rva not in self.lf.whole
+    def callee(self, t, nxt, opts):
+        """the C that goes to t with nxt pushed: in place when t is marked inline"""
+        lf = self.lf
+        if t in lf.whole and 'inline' in lf.whole[t] and t != self.entry and len(self.path) < 3 and t not in self.fns and nxt in lf.blocks:
+            return [self.to((self.path + (nxt,), t))]
+        return self.leave(lf.B(t)) if t in lf.blocks else [f'c->eip = {lf.gaddr(t)};'] + self.leave('a64_go')
+
+    def block(self, k):
+        """the C of one block, with x87 and exits still to be filled in (depths come later)"""
+        lf = self.lf; path, rva = k; self.at, self.path, self.edges[k] = k, path, []
+        self.fns = {self.entry} | {self.fn_of[path[:n]] for n in range(1, len(path) + 1)}; self.fn = self.fn_of[path]
+        opts = lf.whole.get(self.fn, {}); out = []; self.cur = rva
+        while True:
+            i = self.ins[rva]; nxt = rva + i.size; m = flow_mn(i.mnemonic); o = i.operands; ends = True; lf.cur = i
+            if rva in lf.imm_table: raise NotWhole(f'a constant of the runtime at {i.address:#x}')
+            out.append(f'/* {i.address:08x} {i.mnemonic} {i.op_str} */')
+            if m == 'call' and not (o[0].type == X.X86_OP_MEM and o[0].size in (6, 10)):
+                if not path and nxt in lf.blocks: self.after.add(nxt)
+                if o[0].type == X.X86_OP_IMM:
+                    t = o[0].imm - lf.pe.base
+                    if t not in lf.rw.insns and t not in lf.rw.import_targets: raise NotWhole(f'a call out of the code at {i.address:#x}')
+                    if (path + (nxt,)) not in self.fn_of: self.fn_of[path + (nxt,)] = t
+                    out += lf.push(lf.gaddr(nxt)) + self.callee(t, nxt, opts)
+                else:
+                    out += [f'{{ uint32_t t = {lf.rd(o[0], 4)};'] + lf.push(lf.gaddr(nxt)); cell, g = opts.get('ptr', (None, None))
+                    if g is not None and (o[0].type == X.X86_OP_REG or not (o[0].mem.base or o[0].mem.index) and o[0].mem.disp & 0xffffffff == cell + lf.pe.base):
+                        self.fn_of.setdefault(path + (nxt,), g); c = self.callee(g, nxt, opts)
+                        if 'goto' in c[-1]: out += [f'if (t == {lf.gaddr(g)}) {{'] + c + ['}']
+                    out += ['c->eip = t;'] + self.leave('a64_go') + ['}']
+                if not path and nxt in lf.blocks: self.todo.append(((), nxt))
+            elif m == 'ret':
+                n = o[0].imm if o else 0; out += [f'{{ uint32_t t = LD32(M, esp); esp += {4 + n}u;']
+                if path: out += [f'if (t == {lf.gaddr(path[-1])}) {{', self.to((path[:-1], path[-1])), '}']
+                out += ['c->eip = t;'] + self.leave('a64_go') + ['}']
+            else:
+                try: lines, ends = lf.insn(rva, i)
+                except Unlifted as e: raise NotWhole(f'{e} at {i.address:#x}')
+                out += lines
+            if ends: break
+            if nxt in lf.blocks or nxt not in self.ins: out += self.goto(nxt); break
+            rva = nxt
+        return out
+
+    def x87(self, lines, depth, emit):
+        """lines with the x87 stack as locals, from a depth at their start. emit(kind, depth) gives the text of an exit
+        ("FS") or a branch; without it only the depths are wanted. Values are numbered from the bottom: ST(0) at depth d is f<d>"""
+        d = depth; out = []
+        for ln in lines:
+            for was, now in (('x87_fix(x87_mul(c->fcw, a_, b_), a_, b_)', 'x87_mul_w(fcw, a_, b_)'), ('x87_fix(x87_div(c->fcw, a_, b_), a_, b_)', 'x87_div_w(fcw, a_, b_)'), ('x87_m32(', 'x87_m32_w(')): ln = ln.replace(was, now)
+            r, at = '', 0
+            for t in re.finditer(X87_TOKEN.pattern + r'|@TO(\d+)@', ln):
+                r += ln[at:t.start()]; at = t.end(); w = t[0]
+                if w == 'fpush(c, ': d += 1; self.touch(d); r += f'{self.f(d)} = ('
+                elif w == 'fpop(c);': self.touch(d); d -= 1
+                elif w.startswith('ST('): self.touch(d - int(t[1])); r += self.f(d - int(t[1]))
+                elif w == 'fcom_set(c, ': r += 'fsw = fcom_word(fsw, '
+                elif w == 'fsw_read(c)': r += f'fsw_word(fsw, fk - ({d}))'
+                elif w == 'c->fsw': r += 'fsw'
+                elif w == 'c->fcw = ': r += 'fcw = c->fcw = '
+                elif w == 'c->fcw': r += 'fcw'
+                elif w == '@FS@': r += emit('FS', d)
+                elif w.startswith('@TO'): r += emit(int(t[2]), d)
+                else: raise NotWhole(f'x87 state as a whole ({w})')
+            out.append(r + ln[at:])
+        return out
+    def f(self, n): return f'f{n}' if n >= 0 else f'f_{-n}'
+    def touch(self, n): self.used.add(n)
+
+    def write(self):
+        lf = self.lf; self.used, self.fn_of = set(), {(): self.entry}; self.todo = [((), self.entry)]
+        lf.region, lf.top, lf.xloc = self, None, (); keep = lf.SYNC; lf.SYNC = lf.SYNC0 + ' @FS@'
+        try:
+            while self.todo:
+                k = self.todo.pop()
+                if k in self.text: continue
+                self.text[k] = None; self.text[k] = self.block(k)
+        finally: lf.region, lf.SYNC = None, keep
+        # depths: each group of blocks joined by branches has one origin; a group starts at the entry or after a call
+        deltas = {}
+        for k in self.text:
+            got = {}; self.x87(self.text[k], 0, lambda what, d: got.__setitem__(what, d) or ''); deltas[k] = got
+        near = defaultdict(list)
+        for k, e in self.edges.items():
+            for n, t in enumerate(e): near[k].append((t, deltas[k][n])); near[t].append((k, -deltas[k][n]))
+        depth = {}
+        for s in sorted(self.text):
+            if s in depth: continue
+            depth[s] = 0; todo = [s]
+            while todo:
+                k = todo.pop()
+                for t, by in near[k]:
+                    if t not in depth: depth[t] = depth[k] + by; todo.append(t)
+                    elif depth[t] != depth[k] + by: raise NotWhole(f'two x87 depths at {t[1] + self.pe.base:#x}')
+        self.used = set(); body = []; entries = [self.entry] + sorted(r for r in self.after if r != self.entry and ((), r) in self.text)
+        for k in self.text: self.x87(self.text[k], depth[k], lambda what, d: '')
+        lo, hi = (min(self.used), max(self.used)) if self.used else (0, 0)
+        if hi - lo > 7: raise NotWhole('more than 8 x87 values')
+        def emit(what, d):
+            if what != 'FS': return ''
+            # what is below the top is live; above it, popped: empty, and its value is not kept
+            return ' '.join([f'c->st[(fk - ({n})) & 7] = {self.f(n)}; c->ftag[(fk - ({n})) & 7] = 0;' if n <= d else f'c->ftag[(fk - ({n})) & 7] = 1;' for n in sorted(self.used)] +
+                            [f'c->top = (fk - ({d})) & 7; c->fsw = fsw;'])
+        head = [f'static __attribute__((noinline)) void {self.name}(cpu_t *restrict c) {{', '    ' + lf.LOAD, '    uint16_t fsw = c->fsw, fcw = c->fcw; (void)fcw; uint32_t fk;']
+        if self.used: head.append('    double ' + ', '.join(f'{self.f(n)} = 0' for n in sorted(self.used)) + ';')
+        head.append('    switch (c->eip) {')
+        for r in entries:
+            d = depth[((), r)]
+            load = ' '.join(f'{self.f(n)} = c->st[(fk - ({n})) & 7];' for n in sorted(self.used) if n <= d)
+            head.append(f'    case {lf.gaddr(r)}: fk = c->top + ({d}); {load} goto {self.label(((), r))};')
+        head.append('    default: __builtin_unreachable(); }')
+        for k in sorted(self.text, key=lambda k: (len(k[0]), k[0], k[1])):
+            body.append(f'  {self.label(k)}: A64_AT({lf.gaddr(k[1])});'); body += ['    ' + ln for ln in self.x87(self.text[k], depth[k], emit)]
+        self.entries = entries
+        return '\n'.join(head + body) + '\n}\n'
+
+
+def lift_whole(self):
+    """({block: the C that jumps into its whole function}, the C of the whole functions)"""
+    jump, text, self.whole_done, self.whole_not = {}, [], [], {}
+    for r in sorted(self.whole):
+        if 'only-inline' in self.whole[r]: continue
+        if r not in self.blocks: raise SystemExit(f'whole: no code at {r + self.pe.base:#x}')
+        w = Whole(self, r)
+        try: c = w.write()
+        except NotWhole as e: self.whole_not[r] = str(e); continue
+        n = w.name; text.append(c + f'__attribute__((visibility("hidden"))) void {n}_(cpu_t *c) {{ MUSTTAIL return {n}(c); }}\n'); self.whole_done.append(r)
+        for x in w.entries: jump[x] = f'void {n}_(cpu_t *c);\nvoid {self.B(x)}(cpu_t *restrict c) {{ c->eip = {self.gaddr(x)}; MUSTTAIL return {n}_(c); }}\n\n'
+    return jump, '\n'.join(text)
+Lifter.lift_whole = lift_whole
+
+
 IMM_NAMES = 'whxypqab'
 def read_imm(pe):
     """runtime/imm/<link time>.txt: {rva: (constant, entry of pe2_imm[])} for the one build of a module it was made from
@@ -2770,6 +2971,20 @@ def read_imm(pe):
     for ln in open(p):
         f = ln.split('#')[0].split()
         if f: t[int(f[0], 16) - own] = (int(f[1], 16), 31 + int(f[2][1:]) if f[2][0] == 's' else (int(f[2][1:]) - 1) * 8 + IMM_NAMES.index(f[2][0]))   # s1: the first after the modes'
+    return t
+
+
+def read_whole(pe):
+    """runtime/whole/<link time>.txt: {rva: {option: value}}, the functions of one build of a module to lift whole"""
+    if os.environ.get('DAISY_A64_WHOLE', '1') == '0': return {}
+    try: h = struct.unpack_from('<I', pe.b, 0x3c)[0]; ts, own = struct.unpack_from('<I', pe.b, h + 8)[0], struct.unpack_from('<I', pe.b, h + 24 + 28)[0]
+    except (struct.error, AttributeError): return {}
+    p = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'runtime', 'whole', f'{ts:08x}.txt')
+    if not os.path.exists(p): return {}
+    t = {}
+    for ln in open(p):
+        f = ln.split('#')[0].split()
+        if f: t[int(f[0], 16) - own] = {k: tuple(int(a, 16) - own for a in v.split(':')) if v else True for k, _, v in (x.partition('=') for x in f[1:])}
     return t
 
 
@@ -2810,6 +3025,8 @@ def main():
     if lf.imm_table:
         print(f'  constants from the runtime: {len(lf.imm_done)} of {len(lf.imm_table)}')
         if set(lf.imm_table) - lf.imm_done: raise SystemExit('imm: not lifted: ' + ' '.join(f'{x:#x}' for x in sorted(set(lf.imm_table) - lf.imm_done)))
+    if lf.whole:
+        print(f'  lifted whole: {len(lf.whole_done)} functions' + ''.join(f'; not {r + pe.base:#x}: {why}' for r, why in lf.whole_not.items()))
     print(f'  problems total: {bad}, unlifted instructions: {sum(len(v) for v in lf.unimpl.values())}')
 
 

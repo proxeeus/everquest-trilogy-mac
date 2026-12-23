@@ -48,10 +48,12 @@ def one_a64(job):
     lf = os.path.join(HERE, 'pe2mac', 'lift_a64.py')
     newest = max(os.path.getmtime(lf), os.path.getmtime(os.path.join(HERE, 'pe2mac', 'rewrite.py')),
                  os.path.getmtime(os.path.join(HERE, 'runtime', 'arm64', 'x86cpu.h')), os.path.getmtime(path),
-                 *(os.path.getmtime(os.path.join(HERE, 'runtime', 'imm', f)) for f in os.listdir(os.path.join(HERE, 'runtime', 'imm'))))
-    if os.path.exists(o) and os.path.exists(d + '.base') and open(d + '.base').read() == hex(base) + ORDER and os.path.getmtime(o) > newest:
+                 *(os.path.getmtime(os.path.join(HERE, 'runtime', t, f)) for t in ('imm', 'whole') for f in os.listdir(os.path.join(HERE, 'runtime', t))))
+    how = hex(base) + ORDER + ('' if os.environ.get('DAISY_A64_WHOLE', '1') != '0' else ' blocks')
+    if os.path.exists(o) and os.path.exists(d + '.base') and open(d + '.base').read() == how and os.path.getmtime(o) > newest:
         return f'{os.path.basename(path)}: up to date (arm64)'
     if os.path.exists(o): os.remove(o)          # a stale object from an older lift must not be linked
+    if os.path.exists(f'{d}/{pfx}_whole.c'): os.remove(f'{d}/{pfx}_whole.c')      # written only for a module with a list
     r = subprocess.run([sys.executable, '-I', '-B', lf, path, pfx, d, '--base', hex(base)], capture_output=True, text=True)
     if r.returncode:
         return f'LIFT FAILED {path}\n{r.stderr[-3000:]}'
@@ -66,7 +68,7 @@ def one_a64(job):
     k = subprocess.run(CC_A64 + ['-r', '-nostdlib', '-o', o] + objs, capture_output=True, text=True)
     if k.returncode:
         return f'COMBINE FAILED {path}\n{k.stderr[:3000]}'
-    open(d + '.base', 'w').write(hex(base) + ORDER)
+    open(d + '.base', 'w').write(how)
     return r.stdout.strip()
 
 def one(job):

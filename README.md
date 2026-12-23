@@ -91,6 +91,7 @@ back the sizes of 2001 and `MacResolutions=1280x800,1440x900,1680x1050,1920x1200
 - `tests/modes/run.sh`: every resolution in a window; `full`: in full screen; `press`: the green button and the shortcut
 - `tests/modes/pixels.sh`: 2D drawing, pixel by pixel, with no window
 - `tests/draw/run.sh`: 3D drawing against an earlier version, pixel by pixel, with no window; `times`: how long each takes
+- `tests/whole/run.sh`: the engine's busiest functions, translated whole, against their block versions on made-up memory, with no window
 - `docs/TECHNICAL.md`: how the client works, every fix and why, known gaps, how to trace a problem
 
 `client/`, `build/`, `venv/` and the app are made on your Mac and ignored by git, which takes only the files
