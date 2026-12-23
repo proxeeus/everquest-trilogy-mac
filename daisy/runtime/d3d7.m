@@ -48,9 +48,20 @@ typedef struct d3dev {
 /* ---------------- Metal ---------------- */
 static id<MTLDevice> g_mtl; static id<MTLCommandQueue> g_q; static id<MTLLibrary> g_lib;
 static id<MTLCommandBuffer> g_cb; static id<MTLRenderCommandEncoder> g_enc; static ddsurf *g_enc_rt, *g_enc_z;
-static id<MTLBuffer> g_ring; static uint32_t g_ring_at; static id<MTLTexture> g_white;
-static NSMutableDictionary *g_pipes, *g_depths, *g_samplers;
+static id<MTLBuffer> g_ring; static uint32_t g_ring_at;   /* the one of g_rings in use, and how full */
+static id<MTLTexture> g_white;
+/* what draw() looks up each time: pipelines, depth states and samplers by a number that names their settings. A program uses
+   few of each, so a short list is quicker than a dictionary */
+typedef struct { uint64_t k; id o; } kept;
+typedef struct { kept *v; int n, room; } keep;
+static id kept_get(const keep *t, uint64_t k) { for (int i = 0; i < t->n; i++) if (t->v[i].k == k) return t->v[i].o; return nil; }
+static void kept_put(keep *t, uint64_t k, id o) { if (t->n == t->room) { t->room = t->room ? t->room * 2 : 16; t->v = realloc(t->v, (size_t)t->room * sizeof *t->v); } t->v[t->n++] = (kept){k, o}; }
+static keep g_pipes, g_depths, g_samplers;
+/* vertices and indices of the frame being recorded. When one buffer is full the next is used, so a big frame does not wait for
+   the GPU in its middle; only when all are full (RINGS * 32 MB in one frame) is it sent and waited for */
 #define RING (32u << 20)
+#define RINGS 8
+static id<MTLBuffer> g_rings[RINGS]; static int g_ring_n;
 
 typedef struct { float x, y, z, rhw; uint32_t diffuse, specular; float u, v; } vtx;   /* the layout of FVF 0x1c4 */
 typedef struct { float size[2]; float afunc, aref; float fog[4]; float tfactor[4]; int32_t op[2][6]; int32_t coord[2], fogon, specon; float bias[2]; int32_t flat_, has[2], pad; } uni;
@@ -92,8 +103,7 @@ static int gpu(void) {
     g_mtl = MTLCreateSystemDefaultDevice(); if (!g_mtl) { fprintf(stderr, "d3d7: this Mac has no Metal device\n"); return 0; }
     g_q = [g_mtl newCommandQueue]; NSError *e = nil; g_lib = [g_mtl newLibraryWithSource:SRC options:nil error:&e];
     if (!g_lib) { fprintf(stderr, "d3d7: shaders did not build: %s\n", e.localizedDescription.UTF8String); return 0; }
-    g_ring = [g_mtl newBufferWithLength:RING options:MTLResourceStorageModeShared];
-    g_pipes = [NSMutableDictionary new]; g_depths = [NSMutableDictionary new]; g_samplers = [NSMutableDictionary new];
+    g_ring = g_rings[0] = [g_mtl newBufferWithLength:RING options:MTLResourceStorageModeShared];
     MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:1 height:1 mipmapped:NO];
     g_white = [g_mtl newTextureWithDescriptor:td]; uint32_t w = 0xFFFFFFFF; [g_white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0 withBytes:&w bytesPerRow:4];
     return 1;
@@ -103,11 +113,17 @@ void d3d7_finish(void) {
     if (!g_cb) return;
     end_pass(); [g_cb commit]; [g_cb waitUntilCompleted];
     if (g_cb.status == MTLCommandBufferStatusError) ONCE("the GPU refused a frame: %s\n", g_cb.error.localizedDescription.UTF8String);
-    [g_cb release]; g_cb = nil; g_ring_at = 0;
+    [g_cb release]; g_cb = nil; g_ring_at = 0; g_ring_n = 0; g_ring = g_rings[0];
 }
 void d3d7_forget(ddsurf *s) {
     if (s->rt || s->depth) d3d7_finish();
     [(id)s->rt release]; [(id)s->tex release]; [(id)s->depth release]; s->rt = s->tex = s->depth = 0; s->tex_uniq = 0;
+}
+/* room for n more bytes in one buffer (n <= RING), before a draw takes them */
+static void ring_room(uint32_t n) {
+    if (((g_ring_at + 255) & ~255u) + n <= RING) return;
+    if (g_ring_n + 1 < RINGS && (g_rings[g_ring_n + 1] || (g_rings[g_ring_n + 1] = [g_mtl newBufferWithLength:RING options:MTLResourceStorageModeShared]))) { g_ring = g_rings[++g_ring_n]; g_ring_at = 0; return; }
+    d3d7_finish();
 }
 static uint32_t ring_take(uint32_t n) { uint32_t at = (g_ring_at + 255) & ~255u; if (at + n > RING) return ~0u; g_ring_at = at + n; return at; }
 
@@ -166,8 +182,8 @@ static MTLBlendFactor blend(uint32_t b) {
 /* kind 0: the program's drawing; 1: a clear */
 static id<MTLRenderPipelineState> pipeline(int kind, MTLPixelFormat pf, int z, int on, uint32_t sb, uint32_t db, int color) {
     if (sb == 12) { sb = 5; db = 6; } else if (sb == 13) { sb = 6; db = 5; }   /* BOTHSRCALPHA, BOTHINVSRCALPHA */
-    NSNumber *k = @((uint64_t)pf << 32 | (uint64_t)(kind | z << 1 | on << 2 | color << 3) << 16 | (on ? sb << 8 | db : 0));
-    id<MTLRenderPipelineState> p = g_pipes[k]; if (p) return p;
+    uint64_t k = (uint64_t)pf << 32 | (uint64_t)(kind | z << 1 | on << 2 | color << 3) << 16 | (on ? sb << 8 | db : 0);
+    id<MTLRenderPipelineState> p = kept_get(&g_pipes, k); if (p) return p;
     MTLRenderPipelineDescriptor *pd = [[MTLRenderPipelineDescriptor new] autorelease];
     pd.vertexFunction = [[g_lib newFunctionWithName:kind ? @"vc" : @"vs"] autorelease]; pd.fragmentFunction = [[g_lib newFunctionWithName:kind ? @"fc" : @"fs"] autorelease];
     MTLRenderPipelineColorAttachmentDescriptor *c = pd.colorAttachments[0]; c.pixelFormat = pf; c.writeMask = color ? MTLColorWriteMaskAll : MTLColorWriteMaskNone;
@@ -175,22 +191,22 @@ static id<MTLRenderPipelineState> pipeline(int kind, MTLPixelFormat pf, int z, i
     if (z) pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
     NSError *e = nil; p = [g_mtl newRenderPipelineStateWithDescriptor:pd error:&e];
     if (!p) { ONCE("pipeline: %s\n", e.localizedDescription.UTF8String); return nil; }
-    g_pipes[k] = p; [p release]; return p;
+    kept_put(&g_pipes, k, p); return p;
 }
 static id<MTLDepthStencilState> depth_state(uint32_t func, int write) {
     if (func < 1 || func > 8) func = 8;
-    NSNumber *k = @(func << 1 | (uint32_t)write); id<MTLDepthStencilState> s = g_depths[k]; if (s) return s;
+    uint64_t k = func << 1 | (uint32_t)(write != 0); id<MTLDepthStencilState> s = kept_get(&g_depths, k); if (s) return s;
     MTLDepthStencilDescriptor *dd = [[MTLDepthStencilDescriptor new] autorelease]; dd.depthCompareFunction = (MTLCompareFunction)(func - 1); dd.depthWriteEnabled = write != 0;
-    s = [g_mtl newDepthStencilStateWithDescriptor:dd]; g_depths[k] = s; [s release]; return s;
+    s = [g_mtl newDepthStencilStateWithDescriptor:dd]; kept_put(&g_depths, k, s); return s;
 }
 static id<MTLSamplerState> sampler(const uint32_t *t) {
     uint32_t u = t[13], v = t[14], mag = t[16], mn = t[17], mip = t[18];
-    NSNumber *k = @(u | v << 4 | mag << 8 | mn << 12 | mip << 16); id<MTLSamplerState> s = g_samplers[k]; if (s) return s;
+    uint64_t k = u | v << 4 | mag << 8 | mn << 12 | mip << 16; id<MTLSamplerState> s = kept_get(&g_samplers, k); if (s) return s;
     MTLSamplerDescriptor *d = [[MTLSamplerDescriptor new] autorelease];
     #define AD(x) ((x) == 2 ? MTLSamplerAddressModeMirrorRepeat : (x) == 3 ? MTLSamplerAddressModeClampToEdge : (x) == 4 ? MTLSamplerAddressModeClampToZero : MTLSamplerAddressModeRepeat)
     d.sAddressMode = AD(u); d.tAddressMode = AD(v); d.magFilter = mag >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest; d.minFilter = mn >= 2 ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     d.mipFilter = mip == 2 ? MTLSamplerMipFilterNearest : mip >= 3 ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNotMipmapped;
-    s = [g_mtl newSamplerStateWithDescriptor:d]; g_samplers[k] = s; [s release]; return s;
+    s = [g_mtl newSamplerStateWithDescriptor:d]; kept_put(&g_samplers, k, s); return s;
 }
 static uint32_t uniq_of(const ddsurf *s) { uint32_t u = 1; for (; s; s = s->mip) u = u * 31 + s->uniq; return u ? u : 1; }
 static id<MTLTexture> texture_of(ddsurf *s) {
@@ -239,6 +255,15 @@ static void convert(vtx *o, const uint8_t *v, uint32_t fvf, uint32_t stride, uin
         if ((fvf >> 8) & 15) memcpy(&o->u, p, 8);
     }
 }
+/* The vertices a triangle list uses, numbered in the order it first uses them. The 2001 client draws one texture's triangles at
+   a time out of one array shared by all of them (up to 40000 vertices), so from the lowest index to the highest is mostly other
+   textures' vertices, copied again for each: in a crowd that was over 32 MB a frame. How many; slot[] has the new numbers. */
+static uint16_t g_slot[65536], g_used[65536];
+static uint32_t used_vertices(const uint16_t *idx, uint32_t ni, uint32_t hi) {
+    static uint32_t seen[65536], now; uint32_t n = 0; if (!++now) { memset(seen, 0, sizeof seen); now = 1; }
+    for (uint32_t i = 0; i < ni; i++) { uint32_t x = idx[i] > hi ? hi : idx[i]; if (seen[x] != now) { seen[x] = now; g_slot[x] = (uint16_t)n; g_used[n++] = (uint16_t)x; } }
+    return n;
+}
 static uint32_t draw(d3dev *d, uint32_t prim, uint32_t fvf, const uint8_t *v, uint32_t nv, const uint16_t *idx, uint32_t ni) {
     if (!v || !nv || prim < 1 || prim > 6) return D3D_OK;
     if ((fvf & 0xE) != 4) { ONCE("vertices that need Direct3D's transform (FVF %#x) are not drawn\n", fvf); return D3D_OK; }
@@ -246,17 +271,22 @@ static uint32_t draw(d3dev *d, uint32_t prim, uint32_t fvf, const uint8_t *v, ui
     @autoreleasepool {
         uint32_t stride = fvf_stride(fvf), lo = 0, hi = nv - 1;
         if (idx) { lo = 0xFFFF; hi = 0; for (uint32_t i = 0; i < ni; i++) { if (idx[i] < lo) lo = idx[i]; if (idx[i] > hi) hi = idx[i]; } if (hi >= nv) { ONCE("an index past the vertices: %u of %u\n", hi, nv); hi = nv - 1; if (lo > hi) return D3D_OK; } }
-        uint32_t cnt = hi - lo + 1, n = idx ? ni : cnt, fan = prim == 6 ? (n < 3 ? 0 : (n - 2) * 3) : 0;
+        int pack = idx && prim == 4 && hi - lo >= ni / 4;   /* fewer than that: nearly all are used */
+        uint32_t cnt = pack ? used_vertices(idx, ni, hi) : hi - lo + 1, n = idx ? ni : cnt, fan = prim == 6 ? (n < 3 ? 0 : (n - 2) * 3) : 0;
         if (prim == 6 && !fan) return D3D_OK;
         uint32_t need = cnt * 32 + (fan ? fan : ni) * 2 + 1024; if (need > RING) { ONCE("a draw of %u vertices is too big\n", cnt); return D3D_OK; }
-        if (g_ring_at + need > RING) d3d7_finish();
+        ring_room(need);
         if (!begin(d)) return 0x80004005u;
-        uint32_t va = ring_take(cnt * 32); convert((vtx *)((uint8_t *)g_ring.contents + va), v + (size_t)lo * stride, fvf, stride, cnt);
+        uint32_t va = ring_take(cnt * 32); vtx *vo = (vtx *)((uint8_t *)g_ring.contents + va);
+        if (!pack) convert(vo, v + (size_t)lo * stride, fvf, stride, cnt);
+        else if (fvf == 0x1c4) for (uint32_t i = 0; i < cnt; i++) memcpy(vo + i, v + (size_t)g_used[i] * 32, 32);
+        else for (uint32_t i = 0; i < cnt; i++) convert(vo + i, v + (size_t)g_used[i] * stride, fvf, stride, 1);
         uint32_t ia = 0, in = 0;
         if (idx || fan) {
             in = fan ? fan : ni; ia = ring_take(in * 2); uint16_t *q = (uint16_t *)((uint8_t *)g_ring.contents + ia);
             #define IX(i) (uint16_t)((idx ? (idx[i] > hi ? hi : idx[i]) : (i)) - (idx ? lo : 0))
             if (fan) for (uint32_t i = 0; i + 2 < n; i++) { *q++ = IX(0); *q++ = IX(i + 1); *q++ = IX(i + 2); }
+            else if (pack) for (uint32_t i = 0; i < ni; i++) q[i] = g_slot[idx[i] > hi ? hi : idx[i]];
             else for (uint32_t i = 0; i < ni; i++) q[i] = IX(i);
         }
         const uint32_t *rs = d->s.rs; uni u; memset(&u, 0, sizeof u);

@@ -116,6 +116,13 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     taken, which 004f9320 does first. Found and tested with the client's own mount, open and unmount called from the
     runtime without logging in: 120 of 200 random runs ended in the endless search before, none of the same 200 now.
 
+25. Speed with many characters in view, part 1: drawing (`d3d7.m`). In Kael and the Temple of Veeshan with a raid's worth of
+    bots, 6 to 7.5% of the main thread went to waiting for the GPU in the middle of a frame. The client keeps the triangles
+    of all textures in one array of up to 40000 vertices and draws one texture at a time, so each draw copied nearly the
+    whole array, and the 32 MB buffer they go to filled up. A triangle list now takes only the vertices it uses, a full
+    buffer is followed by another without waiting, and pipelines, depth states and samplers are looked up in short lists.
+    `tests/draw/run.sh` draws made-up crowds with the version before and this one: every pixel is the same.
+
 ## Known gaps and tracing
 What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the
 newest run is kept, so after a crash read it (or copy it) before starting the client again. A quit with exit code 73
