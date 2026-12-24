@@ -178,6 +178,7 @@ The commit "DAISY as published" is the author's version `ad7f83d`; every commit 
 | `tests/modes/run.sh` | Every resolution in a window; `full`: in full screen; `press`: the green button and the shortcut |
 | `tests/modes/pixels.sh` | 2D drawing, pixel by pixel, with no window |
 | `tests/draw/run.sh` | 3D drawing against an earlier version, pixel by pixel, with no window; `times`: how long each takes |
+| `tests/netdrop/run.sh` | A network that goes away for a few seconds, with no window; takes 50 seconds |
 | `tests/whole/run.sh` | The engine's busiest functions, translated whole, against their block versions on made-up memory, with no window |
 
 </details>
