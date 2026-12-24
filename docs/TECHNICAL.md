@@ -173,6 +173,15 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     times the same as once and of the right weight, one pointer, 3D and 2D in order; it fails with one page for both buffers, the
     see-through colour drawn, or 3D that does not empty the page. A whole page costs 0.4 ms of the processor a frame. Why this way:
     [STONE-UI.md](STONE-UI.md).
+31. "You have been disconnected" when the Mac changed Wi-Fi band (24 December 2026, North Karana): the client ends the session
+    on the first UDP send that fails with anything but "would block" (004f7760 returns 1, 004f4280 closes with reason
+    `0x70000`; `dbg.txt` says "reason = 458752"). Going from 5 to 2.4 GHz, macOS took the Mac's address away for 2.7 seconds.
+    A server on the same Mac is affected too when the client reaches it by that address and not by 127.0.0.1. A datagram
+    that fails for want of a network now counts as a lost packet (win_misc.c `dgram_lost`), for up to 30 seconds after the
+    last one that left for the same address; the client resends what matters and has its own limit of 120 seconds without
+    an answer. With no network from the start the error is reported as before. The log says "sock: the network is away",
+    with macOS' reason, and "is back". `tests/netdrop/run.sh` makes sends fail on request: six kinds of outage ended in an
+    error before, none now. A real change of band in the game is still to be seen.
 
 ## Known gaps and tracing
 What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the

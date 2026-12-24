@@ -14,6 +14,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 /* ---------------- registry: flat store "KEY\tNAME\tTYPE\tDATA" persisted in $PE2_ROOT/registry.txt ---------------- */
@@ -300,7 +301,30 @@ static void dump_pkt(const char *what, uint32_t fd, const uint8_t *b, int n) {
     for (int i = 0; i < k; i++) asc[i] = b[i] >= 32 && b[i] < 127 ? b[i] : '.'; asc[k] = 0;
     fprintf(stderr, "sock: %s fd %u %d bytes %s |%s|\n", what, fd, n, hex, asc);
 }
-BOTH(20, sendto, 6, { dump_pkt("send", a[0], P(a[1]), a[2]); struct sockaddr_storage s; socklen_t l = sa_in(a[4], a[5], &s); ssize_t r = sendto(a[0], P(a[1]), a[2], a[3], a[4] ? (struct sockaddr *)&s : 0, a[4] ? l : 0); if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
+/* A datagram that cannot leave because the network is away for a moment is a lost packet, not an error. When a Mac changes
+   Wi-Fi band it can be without an address for a few seconds, its own server's included, and EverQuest's client ends the
+   session on the first send that fails with anything but WSAEWOULDBLOCK (004f7760, 004f4280). It resends what matters.
+   Only within 30 seconds of a datagram that did leave for the same address: with no network at all, or for longer, the
+   program is told. For the same address, because the client wakes its own threads through 127.0.0.1, which always works. */
+static int dgram_lost(int fd, const struct sockaddr_storage *to, ssize_t r) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static struct { uint32_t ip; int away; uint64_t last; } dest[8];
+    int e = errno, lost = 0, t; socklen_t l = sizeof t;
+    if (r < 0 && e != EADDRNOTAVAIL && e != ENETDOWN && e != ENETUNREACH && e != ENOBUFS && e != EHOSTDOWN && e != EHOSTUNREACH) return 0;
+    if (to->ss_family != AF_INET || getsockopt(fd, SOL_SOCKET, SO_TYPE, &t, &l) || t != SOCK_DGRAM) { errno = e; return 0; }
+    uint32_t ip = ((const struct sockaddr_in *)to)->sin_addr.s_addr; uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    char h[32]; time_t w = time(0); int say = 0;
+    pthread_mutex_lock(&lock);
+    int k = 0; for (int i = 0; i < 8; i++) { if (dest[i].last && dest[i].ip == ip) { k = i; break; } if (dest[i].last < dest[k].last) k = i; }
+    int known = dest[k].last && dest[k].ip == ip;
+    if (r >= 0) { say = known && dest[k].away; dest[k].ip = ip; dest[k].away = 0; dest[k].last = now; }      /* a new one takes the oldest place */
+    else if (known && now - dest[k].last < 30000000000) { lost = 1; say = !dest[k].away; dest[k].away = 1; }
+    pthread_mutex_unlock(&lock);
+    if (say && lost) fprintf(stderr, "sock: the network is away (%s), packets count as lost: %s", strerror(e), ctime_r(&w, h));
+    else if (say) fprintf(stderr, "sock: the network is back: %s", ctime_r(&w, h));
+    errno = e; return lost;
+}
+BOTH(20, sendto, 6, { dump_pkt("send", a[0], P(a[1]), a[2]); struct sockaddr_storage s; socklen_t l = sa_in(a[4], a[5], &s); ssize_t r = sendto(a[0], P(a[1]), a[2], a[3], a[4] ? (struct sockaddr *)&s : 0, a[4] ? l : 0); if (dgram_lost(a[0], &s, r)) return a[2]; if (r < 0) { wsa_err(); return 0xffffffff; } return r; })
 BOTH(22, shutdown, 2, { return shutdown(a[0], a[1]) ? (wsa_err(), 0xffffffff) : 0; })
 BOTH(21, setsockopt, 5, {
     int lvl = a[1], opt = a[2];
