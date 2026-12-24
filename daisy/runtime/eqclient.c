@@ -33,7 +33,12 @@
 
    6. The stone interface at every size. It is a page of 640x480 pixels, which the client puts in the middle of a larger
       screen (SCREENS SAME on): a quarter of the height at 3024x1890. 006b6504 is the size's number while such a page is up
-      and 0 otherwise (0040e58b). All that is drawn on the screen then is shown as large as fits (d3d7.m, ddraw.m). */
+      and 0 otherwise (0040e58b). All that is drawn on the screen then is shown as large as fits (d3d7.m, ddraw.m).
+
+   7. The hole in the back of the human woman's plate helm (a fault in the game's own model, HUFHE03 in global_chr.s3d). Down
+      the middle of the back the texture's u is a little below 0, so it goes on at the texture's other edge, where the
+      eye slot is: see-through. The man's helm has 5/256 there. The engine reads a model file a piece at a time under a
+      lock (10022463), so the piece is put right in memory as that lock is let go, before the engine looks at it. */
 #include "pe2.h"
 #include <CoreGraphics/CoreGraphics.h>
 #include <math.h>
@@ -88,6 +93,24 @@ void pe2_eq_lock(uint32_t cs, int held) {
     if (held) { if (cs == 0x6f0368) link_packs(); return; }
     if (!g_game || !*(uint8_t *)P(0x6b7111)) return;          /* 6b7111: the world is to close */
     uint32_t net = rd(0x6ecca8), game = rd(0x6efe2c); if (net && cs == net + 0xe4 && game && rd(game + 4) == 5) close_bags();
+}
+
+/* ---------------- the hole in a helm ---------------- */
+/* a mesh as the file has it (fragment 0x36, format 0x15500): the numbers of vertices and of texture places at +0x4c, the
+   vertices from +0x60, 6 bytes each, then the texture places, u and v in 256ths. Only this very mesh is touched. */
+static int mend_helm(uint8_t *f, uint32_t size) {
+    static const struct { int16_t i, u, v; } seam[10] = {{108, -9, 14}, {122, -9, 249}, {123, -9, 165}, {146, -9, 245}, {147, -9, 165}, {168, -14, 7}, {172, -14, 166}, {179, -14, 166}, {184, -14, 255}, {186, -14, 250}};
+    uint16_t n[2]; if (size != 0x39d0) return 0; memcpy(n, f + 0x4c, 4); if (n[0] != 268 || n[1] != 268) return 0;
+    uint8_t *t = f + 0x60 + 268 * 6; for (int i = 0; i < 10; i++) if (memcmp(t + seam[i].i * 4, &seam[i].u, 4)) return 0;
+    for (int i = 0; i < 10; i++) { int16_t u = 5; memcpy(t + seam[i].i * 4, &u, 2); } return 1;
+}
+/* each time a lock is let go; ret: where that call returns to. 100224fe: a part of a file has been copied to where it was
+   asked for. The reader: +0xc the lock, +0x8040 the size of the piece, +0x8044 the piece */
+void pe2_eq_unlock(uint32_t cs, uint32_t ret) {
+    if ((ret & 0xffff) != 0x24fe) return;                     /* a module starts on a multiple of 0x10000 */
+    uint32_t at = pe2_module_by_name("eqgfx_dx7.dll"), pe; if (!at || ret != at + 0x224fe) return;
+    pe = rd(at + 0x3c); if (pe >= 0x1000 || rd(at + pe + 8) != 0x3b6211f3u) return; uint32_t r = cs - 0xc, piece = rd(r + 0x8044);
+    if (piece && mend_helm(P(piece), rd(r + 0x8040))) fprintf(stderr, "eq: the hole in the back of the human woman's plate helm: closed\n");
 }
 
 /* ---------------- the stone page ---------------- */

@@ -182,6 +182,14 @@ its real failure value. `tests/av/run.sh` tests text, 3D sound and music without
     an answer. With no network from the start the error is reported as before. The log says "sock: the network is away",
     with macOS' reason, and "is back". `tests/netdrop/run.sh` makes sends fail on request: six kinds of outage ended in an
     error before, none now. A real change of band in the game is still to be seen.
+32. A hole in the back of the human woman's plate helm: a fault in the game's own model, so on Windows too (not tried there).
+    The mesh `HUFHE03` in `global_chr.s3d` has the texture's u at -9 and -14 (in 256ths) down the middle of the back, where the
+    man's helm (`HUMHE03`) has 5. Below 0 the texture goes on at its other edge, and there `helm15.bmp` has the eye slot, in the
+    see-through colour, with its gold rim. The engine takes a model file a piece at a time (10022463, under a lock of its own);
+    as that lock is let go the piece is in memory and not yet looked at, and the ten vertices get 5 (eqclient.c `mend_helm`).
+    No game file is changed. Checked by drawing the mesh outside the game, before and after, and by having the engine's
+    reader read six character files: ten numbers of this one mesh differ, nothing else in 71582 pieces. The log says
+    "the hole in the back of the human woman's plate helm: closed". Confirmed in the game by the user (24 December 2026).
 
 ## Known gaps and tracing
 What the client prints goes to `~/Library/Logs/DAISY/eqgame.log`, also when it is opened from the Finder. Only the
